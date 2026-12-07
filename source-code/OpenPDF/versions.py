@@ -5,8 +5,9 @@ uploaded). Each tracked document gets a folder named from a hash of its absolute
 path, holding the snapshot PDFs plus an index.json of metadata.
 
 index.json is replaced whole, never rewritten in place, so a full disk leaves the
-previous index intact. An index that is there but unreadable (cut short by an
-older build) is kept aside and the list is rebuilt from the snapshot files.
+previous index intact. An index with malformed contents (cut short by an older
+build) is kept aside and the list is rebuilt from the snapshot files. Read errors
+propagate without modifying the index.
 """
 from pathlib import Path
 import hashlib
@@ -41,7 +42,7 @@ def _load_index(doc_dir):
     except FileNotFoundError:
         if not any(doc_dir.glob('*.pdf')):
             return []
-    except (OSError, ValueError):
+    except ValueError:
         pass
     return _rebuild_index(doc_dir)
 
@@ -66,7 +67,7 @@ def _salvage(file):
 
 
 def _rebuild_index(doc_dir):
-    """List the snapshot files when index.json is unreadable or missing, with
+    """List the snapshot files when index.json is malformed or missing, with
     the details any damaged index still holds. The damaged file is renamed to
     index.json.unreadable-<time> and kept; only if it cannot be renamed does
     the next save replace it, with this full list."""

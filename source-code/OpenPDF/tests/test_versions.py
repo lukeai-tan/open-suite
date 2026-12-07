@@ -69,6 +69,56 @@ class VersionHistoryTests(unittest.TestCase):
         versions.version_file(self.doc_path, record['id']).unlink()  # file vanished
         self.assertEqual(versions.list_versions(self.doc_path), [])  # not listed, no crash
 
+    def test_index_read_errors_preserve_history(self):
+        data = make_pdf()
+        for operation in ('list', 'save'):
+            for error_number in (errno.EACCES, errno.EIO):
+                with self.subTest(operation=operation, errno=error_number):
+                    path = str(Path(self.tmp.name) / f'{operation}-{error_number}.pdf')
+                    a = versions.save_version(path, data, 'A')
+                    b = versions.save_version(path, data, 'B')
+                    folder = versions._doc_dir(path)
+                    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+                    real_read = Path.read_bytes
+                    error = OSError(error_number, 'Injected index read failure')
+
+                    def denied_read(file):
+                        if file.parent == folder and (file.name == 'index.json' or
+                                file.name.startswith('index.json.unreadable-')):
+                            raise error
+                        return real_read(file)
+
+                    caught = None
+                    with mock.patch.object(Path, 'read_bytes', denied_read):
+                        try:
+                            if operation == 'list':
+                                versions.list_versions(path)
+                            else:
+                                versions.save_version(path, data, 'C')
+                        except OSError as exc:
+                            caught = exc
+
+                    self.assertEqual({p.name for p in folder.iterdir()}, set(before))
+                    for file in folder.iterdir():
+                        self.assertEqual(file.read_bytes(), before[file.name])
+                    self.assertIs(caught, error)
+                    restored = {r['id']: r for r in versions.list_versions(path)}
+                    self.assertEqual(restored, {a['id']: a, b['id']: b})
+
+    def test_missing_index_rebuilds_existing_snapshots(self):
+        data = make_pdf()
+        a = versions.save_version(self.doc_path, data, 'A')
+        b = versions.save_version(self.doc_path, data, 'B')
+        folder = versions._doc_dir(self.doc_path)
+        (folder / 'index.json').unlink()
+
+        listed = versions.list_versions(self.doc_path)
+        self.assertEqual({r['id'] for r in listed}, {a['id'], b['id']})
+        for record in listed:
+            self.assertEqual(versions.read_version(self.doc_path, record['id']), data)
+        saved = json.loads((folder / 'index.json').read_text(encoding='utf-8'))
+        self.assertEqual({r['id']: r for r in saved}, {r['id']: r for r in listed})
+
 
     def _disk_full_after(self, half):
         def write(data):
