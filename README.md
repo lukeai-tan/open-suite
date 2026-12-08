@@ -327,6 +327,18 @@ python -m unittest discover -s tests
 
 The OCR test is skipped when Tesseract is not installed.
 
+### 5. Prepare a Release
+
+Set the new version in the root `package.json`, then run `npm run version:sync`
+to update both OpenSlides manifests and their lockfiles. Update the
+[release notes](source-code/OpenPDF/RELEASE-NOTES.md) for the complete suite and
+run `npm test` before opening the release preparation PR.
+
+After the PR is merged into `master`, CI builds and checks both platforms, then
+publishes `v<version>` with the Windows and Linux downloads and SHA-256 checksums.
+An existing published version is left unchanged; a new release needs a new
+version number.
+
 ## 9. Repository Structure
 
 ```
