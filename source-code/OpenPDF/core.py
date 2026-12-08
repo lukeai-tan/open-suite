@@ -322,7 +322,7 @@ class PDF:
 
     def restore(self, data, password=''):
         # data is what bytes() or snapshot() returned.
-        base, tail = data if isinstance(data, tuple) else (data, b'')
+        base, tail = self._parts(data)
         self.replace(self.unlocked(base + tail if tail else base, password), base, tail)
 
     def replace(self, doc, base=None, tail=b''):
@@ -351,8 +351,8 @@ class PDF:
                 pass
         tail = self._changes()
         if tail is None:
-            # No usable base (new, encrypted or repaired file, or renumbered by
-            # a garbage-collecting save): take one full copy and continue from it.
+            # No usable base (new, encrypted or repaired file): take one full
+            # copy and continue from it.
             data = self.bytes()
             self.restore(data)
             return data
@@ -444,13 +444,30 @@ class PDF:
                 mask |= flags
         return mask
 
+    def _collected_bytes(self, **options):
+        """A compacted copy (garbage=4, deflate) of the document as it is now.
+
+        Garbage collection renumbers the document it runs on, which would make
+        MuPDF's change record and the undo base unusable (#133, #138), so it runs
+        on a throwaway copy opened from snapshot(): the open document, its undo
+        base and its thumbnails stay as they are.
+        """
+        base, tail = self._parts(self.snapshot())
+        work = fitz.open(stream=base + tail if tail else base, filetype='pdf')
+        try:
+            chosen = dict(garbage=4, deflate=True)
+            chosen.update(options)
+            return work.tobytes(**chosen)
+        finally:
+            work.close()
+
+    @staticmethod
+    def _parts(step):
+        return step if isinstance(step, tuple) else (step, b'')
+
     def snapshot_bytes(self, password=''):
-        # A copy that is kept on disk (version history). With a password it is
-        # encrypted exactly as save() encrypts, so it is no easier to read than
-        # the protected document it was taken from.
-        data = self.doc.tobytes(**self._save_options(password))
-        self._base = self._file = None  # garbage collection renumbered the open document
-        return data
+        # A compacted copy, encrypted when the open document is protected.
+        return self._collected_bytes(**self._save_options(password))
 
     def snapshot_key(self, password=''):
         # Two encrypted copies of the same content differ throughout, so version
@@ -459,12 +476,11 @@ class PDF:
         if not password:
             return None
         from versions import content_key
-        plain = self.doc.tobytes(garbage=4, deflate=True, no_new_id=True, encryption=fitz.PDF_ENCRYPT_NONE)
+        plain = self._collected_bytes(no_new_id=True, encryption=fitz.PDF_ENCRYPT_NONE)
         return content_key(plain, password)
 
     def save(self, path, password='', owner_password='', permissions=None):
-        data = self.doc.tobytes(**self._save_options(password, owner_password, permissions))
-        self._base = self._file = None  # garbage collection renumbered the open document
+        data = self._collected_bytes(**self._save_options(password, owner_password, permissions))
         self._atomic_write(path, data)
 
     def _save_options(self, password='', owner_password='', permissions=None):
@@ -505,11 +521,7 @@ class PDF:
                 os.unlink(tmp)
 
     def current_size(self):
-        # no_new_id: a plain save writes a new random trailer /ID, whose encoded
-        # length varies, so an unchanged document measured a few bytes differently.
-        data = self.doc.tobytes(garbage=4, deflate=True, no_new_id=True)
-        self._base = self._file = None  # garbage collection renumbered the open document
-        return len(data)
+        return len(self._collected_bytes(no_new_id=True))
 
     @staticmethod
     def optimize_data(data, dpi=120, quality=70, downsample_images=True,
