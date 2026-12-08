@@ -65,6 +65,24 @@ class SigningTests(unittest.TestCase):
         finally:
             signed_pdf.close()
 
+    def test_signature_stays_visible_on_cropped_rotated_pages(self):
+        pkcs12 = self.make_id()
+        for rotation in (0, 90, 180, 270):
+            with self.subTest(rotation=rotation):
+                page = self.pdf.doc[0]
+                page.set_cropbox(fitz.Rect(70, 90, 550, 700))
+                page.set_rotation(rotation)
+                out = self.root / f'signed-{rotation}.pdf'
+                self.pdf.sign(out, pkcs12, 'idpw')
+                with fitz.open(out) as signed:
+                    page = signed[0]
+                    widget = next(page.widgets())
+                    shown = widget.rect * page.rotation_matrix
+                    self.assertGreater(shown.width, 0)
+                    self.assertGreater(shown.height, 0)
+                    self.assertTrue(page.rect.contains(shown), (page.rect, shown))
+                self.assertTrue(PDF.verify_signatures(out.read_bytes())[0]['valid'])
+
     def test_signing_preserves_working_document_and_undo(self):
         from test_history import Session
         session = Session(self.pdf)

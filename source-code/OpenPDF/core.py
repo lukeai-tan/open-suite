@@ -784,9 +784,12 @@ class PDF:
             raise ValueError('Add a page before signing the document.')
         # Collect on a copy: signing must not mutate the working document or its undo base.
         writer = IncrementalPdfFileWriter(io.BytesIO(self._collected_bytes()))
-        page = self.doc[0].mediabox
-        box = (min(36, page.width / 10), min(36, page.height / 10),
-               min(300, page.width * .9), min(108, page.height * .9))
+        page = self.doc[0]
+        width, height = page.rect.width, page.rect.height
+        margin_x, margin_y = min(36, width / 10), min(36, height / 10)
+        shown = fitz.Rect(margin_x, height - margin_y - min(72, height * .8),
+                          margin_x + min(264, width * .8), height - margin_y)
+        box = tuple(shown * _page_to_pdf(page))
         pdf_signer = signers.PdfSigner(meta, signer=signer,
             new_field_spec=SigFieldSpec(meta.field_name, on_page=0, box=box))
         signed = pdf_signer.sign_pdf(writer, existing_fields_only=False)
