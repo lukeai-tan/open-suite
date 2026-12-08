@@ -1,5 +1,6 @@
 """OpenPDF Studio: local desktop PDF workstation."""
 import io
+import multiprocessing
 import queue
 import secrets
 import sys
@@ -12,11 +13,14 @@ import tkinter as tk
 from tkinter import ttk, filedialog as fd, simpledialog as sd, messagebox as mb, colorchooser
 from pathlib import Path
 import webbrowser
-from versions import save_version, list_versions, read_version, delete_version, version_file
+from versions import (save_version, list_versions, read_version, delete_version, version_file, next_removal,
+                      usage, shared_files, clear_history, orphans, clear_orphan, remember_path, LIMIT as VERSION_LIMIT)
+
+multiprocessing.freeze_support()  # in the built executable, an optimizer worker process runs from here
 
 # Windowed executables have no standard streams. Some conversion dependencies
 # write progress output; give them a real stream and retain diagnostic failures.
-if '--self-test' in sys.argv:
+if '--self-test' in sys.argv and __name__ == '__main__':  # not in an optimizer worker, which imports this file
     sys.stdout = open('smoke-output.log', 'w', encoding='utf-8', buffering=1)
     sys.stderr = sys.stdout
     def test_exception(kind, value, tb):
@@ -34,17 +38,30 @@ elif sys.stdout is None or sys.stderr is None:
 
 import fitz
 from PIL import Image, ImageTk
-from core import PDF, page_numbers, images_to_pdf, office_to_pdf
-from text_tools import find_matches, replace_match, select_text, lines
+from core import PDF, page_numbers, images_to_pdf, office_to_pdf, removed_summary, sanitize_status, OptimizeJob
+from text_tools import find_matches, replace_match, select_text, lines, search_lines, SlicedSearch
 from box_tools import text_sections
+from outline_tools import append_bookmarks
 from inline_editor import InlineEditor
 from rich_editor import RichBoxEditor
-from rich_boxes import boxes, new_box, move_page, apply_redactions
+from rich_boxes import boxes, new_box, move_page
 from thumbnails import Thumbnails
 from pen_tools import add_stroke
-from render_tools import PageCache, pixmap_image
+from render_tools import PageCache, TextCache, pixmap_image
 from ui_tools import enable_dpi_awareness
 from studio_ui import build_workspace
+
+
+def save_snapshot(app, label, confirm=None):
+    """Save Version history's copy of the open document; no change since the
+    newest version adds nothing, and a state an older version holds shares its
+    file (see versions.save_version). With a password the content is
+    recognised before the slow encrypted copy is made, so a state already
+    stored costs no encryption."""
+    if app.password:
+        return save_version(app.path, lambda: app.pdf.snapshot_bytes(app.password), label,
+                            key=app.pdf.snapshot_key(app.password), confirm=confirm)
+    return save_version(app.path, app.pdf.snapshot_bytes(), label, confirm=confirm)
 
 
 class App(tk.Tk):
@@ -55,6 +72,7 @@ class App(tk.Tk):
         self.geometry(f'{min(1440, self.winfo_screenwidth()-24)}x{min(900, self.winfo_screenheight()-100)}')
         self.minsize(1000, 650)
         self.pdf = None
+        self.password = ''  # of the open document; memory only, protects its saved versions
         self.path = None
         self.index = 0
         self.zoom = 1.0
@@ -64,12 +82,17 @@ class App(tk.Tk):
         self.selection = None
         self.inline = None
         self.view_cache = PageCache()
+        self.search_cache = TextCache()
         self.context_frame = None
         self.selected_text = ''
         self.search_query = ''
         self.search_matches = []
         self.search_position = 0
         self.search_window = None
+        self.reset_find_query = None
+        self.search_job = SlicedSearch(lambda tick: self.after(1, tick))
+        self.search_target = 0
+        self.search_report = None
         self.text_quads = []
         self.ink_points = None
         self.ink_color = '#7054d7'
@@ -135,11 +158,28 @@ class App(tk.Tk):
         loaded = PDF(path, password)
         if self.pdf:
             self.pdf.close()
-        self.pdf, self.path = loaded, path
+        self.pdf, self.path, self.password = loaded, path, password
         self.history, self.redo_history, self.index, self.dirty = [], [], 0, False
+        self.signed_edit_warned = False
         self.search_query = ''
+        if getattr(self, 'reset_find_query', None):
+            self.reset_find_query()
         self.refresh()
         self.status.set(f'Opened {Path(path).name}. Drag to select text; switch to Select area for placement/cropping.')
+
+    def ask_password(self, path):
+        # For a file a tool is about to read. Window thread only: it may open a
+        # dialog. '' for an unprotected file, which is not asked about; None
+        # when the user cancels, which the caller treats like cancelling Open.
+        if not PDF.locked(path):
+            return ''
+        name = Path(path).name
+        password = sd.askstring('Password', f'Password for {name}:', show='*', parent=self)
+        if password is None:
+            return None
+        if PDF.locked(path, password):
+            raise ValueError(f'{name} was not opened: that is not its password.')
+        return password
 
     def open(self):
         if not self.confirm_discard():
@@ -154,10 +194,14 @@ class App(tk.Tk):
         if self.pdf:
             self.pdf.close()
         self.pdf = PDF()
+        self.password = ''
         self.pdf.doc.new_page()
         self.pdf.restore(self.pdf.bytes())  # gives undo a base now, so the first edit does not reopen the document
         self.path, self.history, self.redo_history, self.index, self.dirty = None, [], [], 0, True
+        self.signed_edit_warned = False
         self.search_query = ''
+        if getattr(self, 'reset_find_query', None):
+            self.reset_find_query()
         self.refresh()
 
     def output(self, ext):
@@ -165,16 +209,29 @@ class App(tk.Tk):
 
     def save(self):
         self.require()
+        if self.pdf.is_signed() and not mb.askyesno(
+                'Signed document',
+                'This PDF has a digital signature. Saving a new copy here rewrites the '
+                'file and removes that signature. Sign as the last step instead. Continue?',
+                parent=self):
+            return
         path = self.output('.pdf')
         if path:
             self.pdf.save(path)
             self.dirty = False
             self.path = path
+            self.password = ''  # the file now at self.path is unencrypted
             self.update_document_header()
             self.status.set(f'Saved {path}. Export is unencrypted; use Password export to encrypt.')
 
     def change(self, operation, message='Updated document. Save as to export.', dirty_pages=None):
         self.require()
+        if not getattr(self, 'signed_edit_warned', False) and self.pdf.is_signed():
+            self.signed_edit_warned = True
+            mb.showwarning('Signed document',
+                           'This PDF is digitally signed. Editing it here invalidates the '
+                           'signature; saving writes an unsigned copy. Sign as the last step.',
+                           parent=self)
         before = self.pdf.snapshot()
         try:
             operation()
@@ -211,8 +268,46 @@ class App(tk.Tk):
     def text_lines(self, index):
         return self.view_cache.get(self.pdf.doc, 'lines', index, lambda: lines(self.pdf.doc[index]))
 
+    def search_text(self, index):
+        return self.search_cache.get(self.pdf.doc, index, lambda: search_lines(self.pdf.doc[index]))
+
     def find_cached(self, query, page_indices=None):
-        return find_matches(self.pdf.doc, query, page_indices=page_indices, line_provider=self.text_lines)
+        return find_matches(self.pdf.doc, query, page_indices=page_indices, line_provider=self.search_text)
+
+    def search_document(self, position=0, jump=False):
+        """Search every page for the current query in slices, nearest pages
+        first, so the window stays live. When the last slice is in, `position`
+        becomes the current match and the Find window, if open, is told."""
+        doc, query = self.pdf.doc, self.search_query
+        self.search_matches, self.search_target = [], position
+        # No current match while pages are still to come: the list grows on both sides.
+        self.search_position = -1 if query else 0
+        if not query:
+            self.search_job.cancel()
+            # Opening or creating a document empties the query: the Find window must stop saying it searches.
+            if self.search_report:
+                self.search_report(True, jump)
+            return
+        def page(index):
+            if self.pdf is None or self.pdf.doc is not doc or index >= len(doc):
+                return []
+            return self.find_cached(query, [index])
+        def report(matches, done):
+            if self.pdf is None or self.pdf.doc is not doc:
+                self.search_job.cancel()
+                return
+            first = not self.search_matches
+            self.search_matches = matches
+            if done:
+                self.search_position = min(self.search_target, max(0, len(matches) - 1))
+            elif first and matches:
+                self.render()
+            if self.search_report:
+                self.search_report(done, jump)
+            elif done:
+                self.render()
+        pages = sorted(range(len(doc)), key=lambda index: (abs(index - self.index), index))
+        self.search_job.start(pages, page, report)
 
     def update_document_header(self):
         name = Path(self.path).name if self.path else 'Untitled.pdf'
@@ -233,9 +328,13 @@ class App(tk.Tk):
         self.index = max(0, min(self.index, len(self.pdf.doc) - 1))
         self.view_cache.sync(self.pdf.doc)
         self.view_cache.invalidate(dirty_pages)
+        self.search_cache.sync(self.pdf.doc)
+        self.search_cache.invalidate(dirty_pages)
         self.pages.refresh(self.pdf, self.index, dirty_pages=dirty_pages)
         if dirty_pages is None:
-            self.search_matches = self.find_cached(self.search_query)
+            self.search_document(self.search_target if self.search_job.running else self.search_position)
+        elif self.search_job.running:
+            self.search_job.redo(dirty_pages)
         else:
             matches = [m for m in self.search_matches if m['page'] not in dirty_pages]
             matches.extend(self.find_cached(self.search_query, sorted(dirty_pages)))
@@ -510,7 +609,12 @@ class App(tk.Tk):
         self.require()
         paths = fd.askopenfilenames(filetypes=[('PDF', '*.pdf')])
         if paths:
-            self.change(lambda: self.pdf.merge(paths))
+            passwords = {}
+            for path in paths:
+                passwords[path] = self.ask_password(path)
+                if passwords[path] is None:
+                    return  # cancelled: nothing is added
+            self.change(lambda: self.pdf.merge(paths, passwords))
 
     def select(self):
         self.require()
@@ -534,7 +638,7 @@ class App(tk.Tk):
         self.require()
         if len(self.pdf.doc) == 1:
             raise ValueError('Keep at least one page.')
-        self.change(lambda: self.pdf.doc.delete_page(self.index))
+        self.change(lambda: self.pdf.delete_page(self.index))
 
     def blank(self):
         self.change(lambda: self.pdf.doc.new_page(pno=self.index + 1))
@@ -746,7 +850,7 @@ class App(tk.Tk):
         def apply():
             buffer = io.BytesIO()
             img.save(buffer, format='PNG')
-            self.guard(lambda: self.change(lambda: self.pdf.doc[self.index].insert_image(rect, stream=buffer.getvalue())))
+            self.guard(lambda: self.change(lambda: self.pdf.add_signature(self.index, rect, buffer.getvalue())))
             window.destroy()
         canvas.bind('<Button-1>', start)
         canvas.bind('<B1-Motion>', move)
@@ -897,8 +1001,13 @@ class App(tk.Tk):
         def delete():
             item = rows.get(tree.focus())
             if item:
-                self.guard(lambda: self.change(lambda: self.pdf.delete_annotation(item['page'], item['xref']),
-                                               'Annotation deleted.', dirty_pages={item['page']}))
+                touched = set()  # the comment's page now; pages may have moved since the list was read
+                def remove():
+                    page = self.pdf.delete_annotation(item)
+                    if page is None:
+                        raise ValueError('That comment is no longer in the document.')
+                    touched.add(page)
+                self.guard(lambda: self.change(remove, 'Annotation deleted.', dirty_pages=touched))
                 reload()
         tree.bind('<Double-Button-1>', goto)
         empty = tk.StringVar()
@@ -956,33 +1065,36 @@ class App(tk.Tk):
 
     def import_form(self):
         self.require()
-        path = fd.askopenfilename(filetypes=[('Form data', '*.xfdf *.fdf *.xml')])
+        path = fd.askopenfilename(filetypes=[('Form data', '*.xfdf *.xml')])
         if not path:
             return
-        result = {}
-        self.change(lambda: result.update(count=self.pdf.import_form_data(path)), 'Form data imported.')
-        self.status.set(f'Imported {result["count"]} field value(s).')
+        result, refused = {}, []
+        self.change(lambda: result.update(count=self.pdf.import_form_data(path, refused)), 'Form data imported.')
+        status = f'Imported {result["count"]} field value(s).'
+        if refused:
+            status += ' Not imported: ' + '; '.join(f'{name} ({reason})' for name, reason in refused) + '.'
+        self.status.set(status)
 
     def redact(self):
         self.require()
+        removed = []
+        overlays = 'Form fields and comments (notes, highlights, stamps, drawings) that touch it are removed whole.'
         if self.text_quads:
             quads = list(self.text_quads)
-            if mb.askyesno('Redact selected text', 'Permanently remove the selected characters in the exported PDF?', parent=self):
-                def remove():
-                    page = self.pdf.doc[self.index]
-                    for quad in quads:
-                        r = quad.rect + (0.05, 0.05, -0.05, -0.05)
-                        page.add_redact_annot(r, fill=(0, 0, 0))
-                    apply_redactions(page, images=0, graphics=0, text=0)
-                self.change(remove, 'Selected text redacted. Save as to export the cleaned PDF.', dirty_pages={self.index})
+            if mb.askyesno('Redact selected text', f'Permanently remove the selected characters in the exported PDF? {overlays}', parent=self):
+                self.change(lambda: removed.append(self.pdf.redact_quads(self.index, quads)), 'Selected text redacted.', dirty_pages={self.index})
+                self.status.set(f'Selected text redacted. {removed_summary(*removed[0])}Save as to export the cleaned PDF.')
             return
         rect = self.rect()
-        if mb.askyesno('Redact', 'Remove text, image pixels, and intersecting graphics in this area? Save as a new file afterward.', parent=self):
-            self.change(lambda: self.pdf.redact(self.index, rect), 'Area redacted. Save as to write a cleaned PDF. Other copies and metadata are separate.')
+        if mb.askyesno('Redact', f'Remove text, image pixels, and intersecting graphics in this area? {overlays} Save as a new file afterward.', parent=self):
+            self.change(lambda: removed.append(self.pdf.redact(self.index, rect)), 'Area redacted.')
+            self.status.set(f'Area redacted. {removed_summary(*removed[0])}Save as to write a cleaned PDF. Other copies and metadata are separate.')
 
     def sanitize(self):
         self.require()
-        self.change(self.pdf.sanitize, 'Document metadata and embedded file attachments removed.')
+        removed = {}
+        self.change(lambda: removed.update(self.pdf.sanitize()), 'Document metadata removed.')
+        self.status.set(sanitize_status(removed))
 
     def encrypt(self):
         self.require()
@@ -1041,6 +1153,90 @@ class App(tk.Tk):
                 return
             data[key] = value
         self.change(lambda: self.pdf.doc.set_metadata(data))
+
+    def create_digital_id(self):
+        window = tk.Toplevel(self)
+        window.title('Create digital ID')
+        window.transient(self)
+        window.resizable(False, False)
+        frame = ttk.Frame(window, padding=16)
+        frame.pack(fill='both', expand=True)
+        name, org, password = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        ttk.Label(frame, text='A self-signed digital ID (.p12) for signing PDFs. Keep the file and\n'
+                             'password safe; anyone with both can sign as you.',
+                  style='Muted.TLabel', justify='left').grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 10))
+        for r, (label, var, hide) in enumerate([('Name', name, False), ('Organisation (optional)', org, False),
+                                                ('Password', password, True)], start=1):
+            ttk.Label(frame, text=label).grid(row=r, column=0, sticky='w', padx=(0, 10), pady=4)
+            ttk.Entry(frame, textvariable=var, width=30, show='*' if hide else '').grid(row=r, column=1, pady=4)
+        def create():
+            path = fd.asksaveasfilename(defaultextension='.p12', filetypes=[('Digital ID', '*.p12')])
+            if not path:
+                return
+            PDF.create_signing_id(path, name.get(), password.get(), org.get())
+            window.destroy()
+            self.status.set(f'Digital ID saved to {Path(path).name}. Use "Sign (certificate)" to sign with it.')
+        actions = ttk.Frame(frame)
+        actions.grid(row=4, column=0, columnspan=2, sticky='e', pady=(12, 0))
+        ttk.Button(actions, text='Cancel', command=window.destroy).pack(side='left', padx=4)
+        ttk.Button(actions, text='Create', command=lambda: self.guard(create)).pack(side='left')
+        window.grab_set()
+
+    def sign_document(self):
+        self.require()
+        pkcs12_path = fd.askopenfilename(title='Choose your digital ID', filetypes=[('Digital ID', '*.p12 *.pfx')])
+        if not pkcs12_path:
+            return
+        window = tk.Toplevel(self)
+        window.title('Sign with certificate')
+        window.transient(self)
+        window.resizable(False, False)
+        frame = ttk.Frame(window, padding=16)
+        frame.pack(fill='both', expand=True)
+        password, reason, location = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        for r, (label, var, hide) in enumerate([('ID password', password, True), ('Reason (optional)', reason, False),
+                                                ('Location (optional)', location, False)]):
+            ttk.Label(frame, text=label).grid(row=r, column=0, sticky='w', padx=(0, 10), pady=4)
+            ttk.Entry(frame, textvariable=var, width=30, show='*' if hide else '').grid(row=r, column=1, pady=4)
+        def sign():
+            out = self.output('.pdf')
+            if not out:
+                return
+            self.pdf.sign(out, pkcs12_path, password.get(), reason=reason.get(), location=location.get())
+            window.destroy()
+            self.status.set(f'Signed copy saved to {Path(out).name}. Open it and use "Verify signatures" to check.')
+        actions = ttk.Frame(frame)
+        actions.grid(row=3, column=0, columnspan=2, sticky='e', pady=(12, 0))
+        ttk.Button(actions, text='Cancel', command=window.destroy).pack(side='left', padx=4)
+        ttk.Button(actions, text='Sign', command=lambda: self.guard(sign)).pack(side='left')
+        window.grab_set()
+
+    def verify_document(self):
+        self.require()
+        if not self.path:
+            raise ValueError('Open a signed PDF file first; verification reads the file on disk.')
+        results = self.pdf.verify_signatures(Path(self.path).read_bytes())
+        if not results:
+            self.status.set('No digital signatures found in this file.')
+            return
+        window = tk.Toplevel(self)
+        window.title('Signatures')
+        window.transient(self)
+        frame = ttk.Frame(window, padding=16)
+        frame.pack(fill='both', expand=True)
+        for result in results:
+            unmodified = result['intact']
+            verified = unmodified and result['valid']
+            mark = '✓' if verified else '✗'
+            line = (f"{mark}  {result['field']} — signed by {result['signer']}\n"
+                    f"     {'Document unchanged since signing' if unmodified else 'Modified after signing'};"
+                    f" signature {'cryptographically valid' if result['valid'] else 'invalid'}")
+            ttk.Label(frame, text=line, justify='left',
+                      foreground='#15803d' if verified else '#b91c1c').pack(anchor='w', pady=4)
+        ttk.Label(frame, text='Self-signed IDs are valid but not chained to a trusted authority.',
+                  style='Muted.TLabel').pack(anchor='w', pady=(8, 0))
+        ttk.Button(frame, text='Close', command=window.destroy).pack(anchor='e', pady=(12, 0))
+        window.grab_set()
 
     def background(self, work, done, message):
         self.busy = True
@@ -1117,86 +1313,223 @@ class App(tk.Tk):
     def compare(self):
         self.require()
         other = fd.askopenfilename(filetypes=[('PDF', '*.pdf')])
+        password = self.ask_password(other) if other else ''
+        if password is None:
+            return  # cancelled
         path = self.output('.html') if other else None
         if path:
-            self.pdf.compare(other, path)
-            webbrowser.open(Path(path).resolve().as_uri())
+            self.compare_in_background(other, path, password)
+
+    def compare_in_background(self, other, output, password=''):
+        # A long document takes seconds to compare: work on a copy, off the
+        # window thread, so the window keeps responding.
+        snapshot = self.pdf.bytes()
+        def work():
+            worker = PDF()
+            try:
+                worker.restore(snapshot)
+                worker.compare(other, output, password)
+            finally:
+                worker.close()
+        def done(_):
+            webbrowser.open(Path(output).resolve().as_uri())
             self.status.set('Text comparison opened. Image/layout changes are not included; OCR scans first.')
+        self.background(work, done, 'Comparing text…')
 
     def _restore_version(self, version_id):
         # Snapshot the current state first, and record an in-memory undo step, so
-        # a restore can be reversed.
-        save_version(self.path, self.pdf.doc.tobytes(garbage=4, deflate=True), 'Before restore')
-        data = read_version(self.path, version_id)
-        self.history.append(self.pdf.bytes())
+        # a restore can be reversed. The document is replaced last: a version that
+        # cannot be unlocked, or a snapshot that cannot be written, changes nothing.
+        # A current state equal to the newest version adds nothing; one an older
+        # version holds adds an entry sharing that version's file.
+        replacement = PDF.unlocked(read_version(self.path, version_id), self.password)
+        try:
+            undo_step = self.pdf.bytes()
+            save_snapshot(self, 'Before restore')
+        except BaseException:
+            replacement.close()
+            raise
+        self.pdf.replace(replacement)
+        self.history.append(undo_step)
         self.history = self.history[-8:]
         self.redo_history.clear()
-        self.pdf.restore(data)
         self.dirty = True
         self.refresh()
         self.status.set('Version restored. Undo to go back, or Save as to keep it.')
+
+    @staticmethod
+    def _size_text(size):
+        if size >= 104858:
+            return f'{size / 1048576:.1f} MB'
+        return f'{max(1, round(size / 1024))} KB' if size > 0 else '0 KB'
+
+    @staticmethod
+    def _version_text(record):
+        when = time.strftime('%Y-%m-%d %H:%M', time.localtime(record['created']))
+        return f"\"{record['label'] or 'Untitled version'}\" ({when})"
 
     def version_history(self):
         self.require()
         if not self.path:
             raise ValueError('Save the document first (Save as) to keep a version history.')
+        remember_path(self.path)
         window = tk.Toplevel(self)
         window.title('Version history')
         window.transient(self)
-        window.geometry('640x420')
+        window.geometry('700x480')
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill='both', expand=True)
-        ttk.Label(frame, text='Snapshots of this document stay on this computer. Save a version, '
-                             'then restore or compare it later.', style='Muted.TLabel', wraplength=600).pack(anchor='w')
+        ttk.Label(frame, text='Snapshots of this document stay on this computer'
+                             + (", protected with the document's password" if self.password else '')
+                             + '. Save a version, then restore or compare it later.', style='Muted.TLabel', wraplength=660).pack(anchor='w')
+        ttk.Label(frame, text=f'At most {VERSION_LIMIT} versions are kept. When there are {VERSION_LIMIT}, saving another '
+                             '(including the copy Restore saves first) deletes the oldest; you are asked first. '
+                             'Saving with nothing changed since the newest version adds nothing; saving a state '
+                             'an older version holds adds a new entry that shares its copy and deletes no saved state.',
+                  style='Muted.TLabel', wraplength=660).pack(anchor='w', pady=(4, 0))
         saver = ttk.Frame(frame)
         saver.pack(fill='x', pady=8)
         label = tk.StringVar()
         ttk.Entry(saver, textvariable=label).pack(side='left', fill='x', expand=True)
-        tree = ttk.Treeview(frame, columns=('when', 'label', 'pages'), show='headings', height=11)
-        for col, head, width in [('when', 'Saved', 150), ('label', 'Label', 320), ('pages', 'Pages', 70)]:
+        tree = ttk.Treeview(frame, columns=('when', 'label', 'pages', 'size'), show='headings', height=11)
+        for col, head, width in [('when', 'Saved', 140), ('label', 'Label', 300), ('pages', 'Pages', 60), ('size', 'Size', 130)]:
+            tree.heading(col, text=head)
+            tree.column(col, width=width, anchor='w')
+        total = tk.StringVar()
+        rows = {}
+        def reload():
+            tree.delete(*tree.get_children())
+            rows.clear()
+            shared = shared_files(self.path)
+            for record in list_versions(self.path):
+                when = time.strftime('%Y-%m-%d %H:%M', time.localtime(record['created']))
+                size = self._size_text(record.get('bytes', 0))
+                if shared.get(version_file(self.path, record['id']).name, 0) > 1:
+                    size += ' (shared)'
+                row = tree.insert('', 'end', values=(when, record['label'] or 'Untitled version', record['pages'], size))
+                rows[row] = record
+            count, used = usage(self.path)
+            total.set(f'{count} of {VERSION_LIMIT} versions, {self._size_text(used)} on disk.')
+        def selected():
+            item = rows.get(tree.focus())
+            if not item:
+                raise ValueError('Select a version in the list first.')
+            return item
+        def removal_note(gone=None):
+            gone = next_removal(self.path) if gone is None else gone
+            return (f'There are already {VERSION_LIMIT} versions, the most kept, so this deletes the oldest: '
+                    + ', '.join(self._version_text(r) for r in gone) + '.') if gone else ''
+        def save():
+            # Asked only once the state is known to be new: an unchanged save deletes nothing.
+            deleted = []
+            def confirm(gone):
+                deleted.extend(gone)
+                return not gone or mb.askyesno('Save version', removal_note(gone) + ' Continue?', parent=window)
+            record = save_snapshot(self, label.get(), confirm=confirm)
+            if record is None:
+                return
+            if record.get('unchanged'):
+                note = f'Nothing changed since {self._version_text(record)}; that version already holds this state, so nothing was added.'
+                self.status.set(note)
+                mb.showinfo('Save version', note, parent=window)
+                return
+            if record.get('same_as'):
+                note = (f'Saved. This state is the same as {self._version_text(record["same_as"])}, '
+                        'so the new version shares that copy on disk.'
+                        + (f' That older entry was removed from the list (at most {VERSION_LIMIT} entries); '
+                           'its state is kept under the new one.' if record.get('replaced') else ''))
+                label.set('')
+                reload()
+                self.status.set(note)
+                return
+            label.set('')
+            reload()
+            self.status.set('Version saved.' + (' The oldest version was deleted.' if deleted else ''))
+        def restore():
+            item = selected()
+            note = removal_note()
+            if mb.askyesno('Restore version', 'Replace the current document with this version? Your current '
+                                              'state is saved as a version first, and Undo brings it back.'
+                                              + (f'\n\nIf the current state is not already a kept version: {note}' if note else ''),
+                           parent=window):
+                self._restore_version(item['id'])
+                reload()
+        def compare():
+            item = selected()
+            out = Path(tempfile.mkdtemp()) / 'version-diff.html'
+            self.compare_in_background(str(version_file(self.path, item['id'])), str(out), self.password)
+        def delete():
+            item = selected()
+            delete_version(self.path, item['id'])
+            reload()
+        def clear():
+            count, used = usage(self.path)
+            if mb.askyesno('Clear history', f'Delete all {count} saved versions of this document '
+                                            f'({self._size_text(used)})? This cannot be undone.', parent=window):
+                clear_history(self.path)
+                reload()
+                self.status.set('Version history cleared.')
+        ttk.Button(saver, text='Save version', command=lambda: self.guard(save)).pack(side='left', padx=(8, 0))
+        # Bottom rows are packed before the list so a small window shrinks the list, not the buttons.
+        buttons = ttk.Frame(frame)
+        buttons.pack(side='bottom', fill='x')
+        ttk.Button(buttons, text='Compare with current', command=lambda: self.guard(compare)).pack(side='left')
+        ttk.Button(buttons, text='Restore', command=lambda: self.guard(restore)).pack(side='left', padx=6)
+        ttk.Button(buttons, text='Delete', command=lambda: self.guard(delete)).pack(side='left')
+        ttk.Button(buttons, text='Close', command=window.destroy).pack(side='right')
+        space = ttk.Frame(frame)
+        space.pack(side='bottom', fill='x', pady=(4, 8))
+        ttk.Label(space, textvariable=total, style='Muted.TLabel').pack(side='left')
+        ttk.Button(space, text='Moved or deleted files…',
+                   command=lambda: self.guard(lambda: self.orphaned_histories(window))).pack(side='right')
+        ttk.Button(space, text='Clear history', command=lambda: self.guard(clear)).pack(side='right', padx=6)
+        tree.pack(fill='both', expand=True, pady=(4, 0))
+        reload()
+        window.grab_set()
+
+    def orphaned_histories(self, parent):
+        # Histories of documents that were renamed, moved or deleted are listed
+        # nowhere else; show them with their size so they can be cleared.
+        window = tk.Toplevel(parent)
+        window.title('Histories of moved or deleted files')
+        window.transient(parent)
+        window.geometry('640x340')
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, text='Saved versions of documents that are no longer at the place they were saved from. '
+                             '"Location not recorded" means it was saved by an older OpenPDF and its document may still exist; '
+                             'opening Version history from that document removes it from this list.', style='Muted.TLabel', wraplength=600).pack(anchor='w')
+        tree = ttk.Treeview(frame, columns=('doc', 'folder', 'versions', 'size'), show='headings', height=9)
+        for col, head, width in [('doc', 'Document', 170), ('folder', 'Was in', 250), ('versions', 'Versions', 70), ('size', 'Size', 80)]:
             tree.heading(col, text=head)
             tree.column(col, width=width, anchor='w')
         rows = {}
         def reload():
             tree.delete(*tree.get_children())
             rows.clear()
-            for record in list_versions(self.path):
-                when = time.strftime('%Y-%m-%d %H:%M', time.localtime(record['created']))
-                row = tree.insert('', 'end', values=(when, record['label'] or 'Untitled version', record['pages']))
-                rows[row] = record
-        def selected():
+            for item in orphans(exclude=self.path):
+                where = Path(item['path']) if item['path'] else None
+                values = ((where.name, str(where.parent)) if where else
+                          (item['source'] or 'Unknown', 'Location not recorded'))
+                rows[tree.insert('', 'end', values=values + (item['versions'], self._size_text(item['bytes'])))] = item
+        def clear():
             item = rows.get(tree.focus())
             if not item:
-                raise ValueError('Select a version in the list first.')
-            return item
-        def save():
-            save_version(self.path, self.pdf.doc.tobytes(garbage=4, deflate=True), label.get())
-            label.set('')
-            reload()
-            self.status.set('Version saved.')
-        def restore():
-            item = selected()
-            if mb.askyesno('Restore version', 'Replace the current document with this version? Your current '
-                                              'state is saved as a version first, and Undo brings it back.', parent=self):
-                self._restore_version(item['id'])
+                raise ValueError('Select a history in the list first.')
+            if mb.askyesno('Clear history', f"Delete the {item['versions']} saved versions of "
+                                            f"{item['path'] or item['source']} ({self._size_text(item['bytes'])})? "
+                                            'This cannot be undone.', parent=window):
+                clear_orphan(item['folder'])
                 reload()
-        def compare():
-            item = selected()
-            out = Path(tempfile.mkdtemp()) / 'version-diff.html'
-            self.pdf.compare(str(version_file(self.path, item['id'])), str(out))
-            webbrowser.open(out.resolve().as_uri())
-        def delete():
-            item = selected()
-            delete_version(self.path, item['id'])
-            reload()
-        ttk.Button(saver, text='Save version', command=lambda: self.guard(save)).pack(side='left', padx=(8, 0))
-        tree.pack(fill='both', expand=True, pady=(4, 8))
         buttons = ttk.Frame(frame)
-        buttons.pack(fill='x')
-        ttk.Button(buttons, text='Compare with current', command=lambda: self.guard(compare)).pack(side='left')
-        ttk.Button(buttons, text='Restore', command=lambda: self.guard(restore)).pack(side='left', padx=6)
-        ttk.Button(buttons, text='Delete', command=lambda: self.guard(delete)).pack(side='left')
-        ttk.Button(buttons, text='Close', command=window.destroy).pack(side='right')
+        buttons.pack(side='bottom', fill='x')
+        tree.pack(fill='both', expand=True, pady=8)
+        def close():
+            window.destroy()
+            parent.grab_set()  # the history dialog stays modal
+        ttk.Button(buttons, text='Clear', command=lambda: self.guard(clear)).pack(side='left')
+        ttk.Button(buttons, text='Close', command=close).pack(side='right')
+        window.protocol('WM_DELETE_WINDOW', close)
         reload()
         window.grab_set()
 
@@ -1223,15 +1556,22 @@ class App(tk.Tk):
         targets = [Path(folder) / (Path(p).stem + '-compressed.pdf') for p in paths]
         if len(set(targets)) != len(targets) or any(p.exists() for p in targets):
             raise ValueError('Output names overlap or already exist. Choose unique filenames and a new folder.')
-        def work():
-            for path, target in zip(paths, targets):
-                pdf = PDF(path)
-                try:
-                    pdf.save(target)
-                finally:
-                    pdf.close()
-            return len(paths)
-        self.background(work, lambda n: self.status.set(f'Compressed {n} PDFs. Already optimized files may not shrink.'), 'Compressing PDFs…')
+        passwords, refused = {}, []
+        for path in paths:  # ask here: no dialog may open from the worker thread
+            try:
+                passwords[path] = self.ask_password(path)
+            except Exception:  # refused, or not a PDF that can be opened at all
+                passwords[path] = None
+            if passwords[path] is None:  # skipped and named in the status; the rest go ahead
+                refused.append(path)
+        chosen = [(path, target) for path, target in zip(paths, targets) if path not in refused]
+        def done(result):
+            written, skipped = result
+            names = ', '.join(Path(p).name for p in refused + skipped)
+            self.status.set(f'Compressed {len(written)} PDFs. Already optimized files may not shrink.'
+                            + (f' Skipped: {names}.' if names else ''))
+        self.background(lambda: PDF.compress_files(*zip(*chosen), passwords) if chosen else ([], []),
+                        done, 'Compressing PDFs…')
 
     def optimize(self):
         self.require()
@@ -1265,15 +1605,60 @@ class App(tk.Tk):
         def options():
             return dict(dpi=max(50, min(300, dpi.get())), quality=max(20, min(95, quality.get())),
                         downsample_images=images.get(), subset_fonts=fonts.get(), strip_metadata=meta.get())
+        kept = {}     # the last estimate and its options, so Export does not repeat the work
+        running = []  # the estimate's worker, stopped when the dialog closes
+        def unreduced(chosen, images, reduced):
+            return chosen['downsample_images'] and images and not reduced
         def estimate():
-            size = len(self.pdf.optimized_bytes(**options()))
-            projected.set(f'Projected: {human(size)} ({delta(size)}). Downsampling is lossy — review quality.')
+            chosen = options()
+            kept.clear()
+            job = OptimizeJob(self.pdf.doc.tobytes(), chosen)
+            running.append(job)
+            projected.set('Estimating…')
+            def work():
+                try:
+                    return job.result()
+                except Exception as exc:
+                    return exc  # handed to done, so the dialog stops saying "Estimating…"
+            def done(result):
+                running.remove(job)
+                if result is None or not window.winfo_exists():
+                    self.status.set('Estimate cancelled.')
+                    return
+                if isinstance(result, Exception):
+                    projected.set('The estimate failed. Try again.')
+                    raise result
+                kept.update(options=chosen, result=result)
+                data, images, reduced = result
+                note = (f'Images kept their resolution: they are only halved, and only\nwhile they stay at or above '
+                        f'{chosen["dpi"]} DPI. Try a lower resolution.' if unreduced(chosen, images, reduced)
+                        else 'Downsampling is lossy — review quality.')
+                projected.set(f'Projected: {human(len(data))} ({delta(len(data))}). {note}')
+                self.status.set(f'Projected: {human(len(data))} ({delta(len(data))}).')
+            self.background(work, done, 'Estimating optimized size…')
+        def closed(event):
+            if event.widget is window:
+                kept.clear()
+                for job in running:
+                    job.cancel()
+        window.bind('<Destroy>', closed)
         def export():
+            chosen = options()
+            result = kept.get('result') if kept.get('options') == chosen else None
             window.destroy()
             path = self.output('.pdf')
-            if path:
-                size = self.pdf.optimize(path, **options())
-                self.status.set(f'Optimized {human(before)} → {human(size)} ({delta(size)}). Saved a new file.')
+            if not path:
+                return
+            job = None if result else OptimizeJob(self.pdf.doc.tobytes(), chosen)
+            def work():
+                data, images, reduced = result or job.result()
+                PDF._atomic_write(path, data)
+                return len(data), images, reduced
+            def done(saved):
+                size, images, reduced = saved
+                note = ' Images kept their resolution.' if unreduced(chosen, images, reduced) else ''
+                self.status.set(f'Optimized {human(before)} → {human(size)} ({delta(size)}). Saved a new file.{note}')
+            self.background(work, done, 'Optimizing PDF…')
         buttons = ttk.Frame(frame)
         buttons.pack(anchor='e', pady=(10, 0))
         ttk.Button(buttons, text='Cancel', command=window.destroy).pack(side='right', padx=(6, 0))
@@ -1295,12 +1680,15 @@ class App(tk.Tk):
         frame = ttk.Frame(window, padding=12)
         frame.pack()
         query = tk.StringVar(value=self.search_query)
-        result = tk.StringVar(value='Type to highlight matching words on the page.')
+        hint = 'Type to highlight matching words on the page.'
+        result = tk.StringVar(value=hint)
         self.find_entry = ttk.Entry(frame, textvariable=query, width=32)
         self.find_entry.grid(row=0, column=0, columnspan=3, sticky='ew', pady=5)
         pending = [None]
+        def nothing():
+            return 'No matches. Scanned pages may need OCR.' if self.search_query else hint
         def show(delta=0):
-            if self.busy or self.inline:
+            if self.busy or self.inline or self.search_job.running:
                 return
             if self.search_matches:
                 self.search_position = (self.search_position + delta) % len(self.search_matches)
@@ -1315,24 +1703,47 @@ class App(tk.Tk):
                 result.set(f'{self.search_position + 1} of {len(self.search_matches)} · Page {self.index + 1}')
             else:
                 self.render()
-                result.set('No matches. Scanned pages may need OCR.')
+                result.set(nothing())
         def perform():
             pending[0] = None
             if not self.pdf or self.busy:
                 return
             self.search_query = query.get()
-            self.search_matches = self.find_cached(self.search_query)
-            self.search_position = 0
-            show()
+            self.search_document(jump=True)
+            if self.search_job.running:
+                result.set('Searching…')
+        def report(done, jump):
+            if not done:
+                searched, total = self.search_job.progress
+                result.set(f'Searching… {searched} of {total} pages · {len(self.search_matches)} found')
+            elif jump and not (self.busy or self.inline):
+                show()
+            else:
+                # A search repeated after undo or redo keeps the page in view.
+                self.render()
+                if self.search_matches:
+                    match = self.search_matches[self.search_position]
+                    result.set(f'{self.search_position + 1} of {len(self.search_matches)} · Page {match["page"] + 1}')
+                else:
+                    result.set(nothing())
+        self.search_report = report
         def changed(*_):
             if pending[0]:
                 self.after_cancel(pending[0])
             pending[0] = self.after(200, perform)
+        def reset_query():
+            # A queued debounce belongs to the old document, not the next file.
+            query.set('')
+            if pending[0]:
+                self.after_cancel(pending[0])
+                pending[0] = None
+        self.reset_find_query = reset_query
         def close():
             if pending[0]:
                 self.after_cancel(pending[0])
-            self.search_query, self.search_matches = '', []
-            self.search_window = None
+            self.search_job.cancel()
+            self.search_query, self.search_matches, self.search_position = '', [], 0
+            self.search_window = self.search_report = self.reset_find_query = None
             window.destroy()
             self.render()
         query.trace_add('write', changed)
@@ -1515,7 +1926,7 @@ class App(tk.Tk):
         self.require()
         name = sd.askstring('Bookmark', 'Title for this page:', parent=self)
         if name:
-            self.change(lambda: self.pdf.doc.set_toc(self.pdf.doc.get_toc() + [[1, name, self.index + 1]]))
+            self.change(lambda: append_bookmarks(self.pdf.doc, [[1, name, self.index + 1]]))
 
     def about(self):
         mb.showinfo('Feature status', 'OpenPDF · OpenSuite — AGPL-3.0-or-later\n\n'

@@ -33,3 +33,19 @@ test('text XML can carry comes back unchanged', () => {
     assert.equal(xmlSafe(s), s);
   }
 });
+
+test('half of an emoji (a lone surrogate) becomes U+FFFD, a whole emoji is kept', () => {
+  assert.equal(xmlSafe('end \uD83D'), 'end �');
+  assert.equal(xmlSafe('\uDE00 start'), '� start');
+  assert.equal(xmlSafe('a\uDE00\uD83Db'), 'a��b');
+  assert.equal(xmlSafe('\uD83D\u0001'), '�');
+  assert.equal(xmlSafe('ok 😀 \uD83D'), 'ok 😀 �');
+  assert.ok(xmlSafe('x'.repeat(4999) + '\uD83D').isWellFormed());
+});
+
+test('long text full of emoji is preserved', () => {
+  // Correctness is independent of CI runner load; performance is measured separately.
+  const text = ('word 😀 ').repeat(1_114_112 / 8);
+  assert.equal(xmlSafe(text), text);
+  assert.ok(xmlSafe(text + '\uD83D').isWellFormed());
+});

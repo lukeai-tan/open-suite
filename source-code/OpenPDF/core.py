@@ -4,32 +4,293 @@ import datetime
 import difflib
 import html
 import io
+import multiprocessing
+import multiprocessing.connection
 import os
+import pickle
+import secrets
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import zlib
 
 import fitz
 from PIL import Image
 from text_tools import find_matches, replace_match, select_text
-from rich_boxes import apply_redactions
+from rich_boxes import apply_redactions, purge_overlays
+from outline_tools import append_bookmarks, copied_bookmarks
+
+
+def removed_summary(fields, comments):
+    """Status text for what a redaction deleted besides page content; '' when nothing."""
+    parts = [f'{n} {noun}{"" if n == 1 else "s"}' for n, noun in ((fields, 'form field'), (comments, 'comment')) if n]
+    if not parts:
+        return ''
+    return f'{" and ".join(parts)} under it {"was" if fields + comments == 1 else "were"} removed. '
+
+
+_PAGE_PART = re.compile(r'(\d+)(?:\s*-\s*(\d+))?')
 
 
 def page_numbers(spec, count):
+    """0-based pages for a list such as ``3,1-2,5-4``, in the order given.
+
+    Every page-range dialog reads its input here, so all of them reject a
+    mistyped list with the same message: what was wrong, then what works.
+    En and em dashes count as hyphens, since pasted ranges often have them.
+    """
+    def error(problem):
+        return ValueError(f'{problem} Enter pages between 1 and {count}, e.g. 1,3-5.')
+
     result = []
-    for part in spec.split(','):
+    for part in spec.replace('\u2013', '-').replace('\u2014', '-').split(','):
         part = part.strip()
         if not part:
             continue
-        if '-' in part:
-            a, b = map(int, part.split('-', 1))
-            result.extend(range(a - 1, b, 1) if a <= b else range(a - 1, b - 2, -1))
-        else:
-            result.append(int(part) - 1)
-    if not result or any(p < 0 or p >= count for p in result):
-        raise ValueError(f'Enter pages between 1 and {count}, e.g. 1,3-5.')
+        match = _PAGE_PART.fullmatch(part)
+        if not match:
+            shown = part if len(part) <= 20 else part[:19] + '\u2026'
+            raise error(f'"{shown}" is not a page number or a range.')
+        a = int(match.group(1))
+        b = int(match.group(2) or a)
+        for page in (a, b):
+            if not 1 <= page <= count:
+                raise error(f'Page {page} is not in this document.')
+        result.extend(range(a - 1, b) if a <= b else range(a - 1, b - 2, -1))
+    if not result:
+        raise error('No pages entered.')
     return result
+
+
+def layout_text(page, tolerance=3):
+    """The page's text line by line as it is laid out: what
+    page.get_text(sort=True) returns, worked out on plain numbers. PyMuPDF
+    builds a Rect object for every word to do it, which made comparing a long
+    document take many times longer than reading its text."""
+    words = page.get_text('words')
+    if not words:
+        return ''
+
+    def rows(items):
+        # Consecutive words whose top or bottom is within `tolerance` of the
+        # row so far share a row.
+        row, top, bottom = [], 0, 0
+        for word in items:
+            if row and (abs(word[1] - top) <= tolerance or abs(word[3] - bottom) <= tolerance):
+                top, bottom = min(top, word[1]), max(bottom, word[3])
+            else:
+                if row:
+                    yield top, bottom, row
+                row, top, bottom = [], word[1], word[3]
+            row.append(word)
+        yield top, bottom, row
+
+    # Reading order first (top to bottom, left to right within a row), then
+    # rows again over that order: the same two passes PyMuPDF makes.
+    words.sort(key=lambda w: (w[3], w[0]))
+    ordered = [w for _, _, row in rows(words) for w in sorted(row, key=lambda w: w[0])]
+    margin = min(w[0] for w in words)
+    lines = []
+    for top, bottom, row in rows(ordered):
+        text, end = '', margin
+        for x0, _, x1, _, word, *_ in sorted(row, key=lambda w: w[0]):
+            # A horizontal gap becomes as many spaces as fit at this word's width.
+            gap = int(round((x0 - end) / (x1 - x0) * len(word))) if x1 > x0 else 0
+            text += ' ' * max(gap, 0 if (end == margin or x0 <= end) else 1) + word
+            end = x1
+        lines.append((top, bottom, text))
+    lines.sort(key=lambda line: line[1])
+    out, last = [lines[0][2]], lines[0][1]
+    for top, bottom, text in lines[1:]:
+        # A vertical gap becomes up to five blank lines.
+        gap = min(int(round((top - last) / (bottom - top))), 5) if bottom > top else 0
+        out.append('\n' * (gap + 1) + text)
+        last = bottom
+    return ''.join(out)
+
+
+def _optimize_worker(conn, data, options):
+    try:
+        conn.send((True, PDF.optimize_data(data, **options)))
+    except Exception as exc:
+        conn.send((False, str(exc)))
+
+
+class OptimizeJob:
+    """PDF.optimize_data in a process of its own. MuPDF keeps the interpreter
+    lock while it rewrites images, so a thread would still freeze the window."""
+
+    def __init__(self, data, options):
+        context = multiprocessing.get_context('spawn')  # fork is unsafe beside Tk and threads
+        self.conn, self.child = context.Pipe(duplex=False)
+        self.process = context.Process(target=_optimize_worker, args=(self.child, data, options), daemon=True)
+        self.started = self.cancelled = False
+
+    def result(self, timeout=None):
+        """Wait for (bytes, images, reduced), or None once cancelled. Blocks: call it off the window thread."""
+        try:
+            if self.cancelled:
+                return None
+            # The document travels with the start-up data, which a worker that dies early
+            # refuses. Nothing is written to the result pipe from this side: on Windows the
+            # worker's end stays open here until the worker takes it, so a write to a worker
+            # stopped before that would wait for ever.
+            self.process.start()
+            self.started = True
+            # The worker has its own copy of its end. With this one closed, a worker that
+            # dies part-way through sending its result ends the read below instead of
+            # leaving it waiting for the rest.
+            self.child.close()
+            if self.cancelled:  # cancel() came while the worker was starting
+                self.process.terminate()
+            # On Windows a worker that dies before taking its end leaves the pipe open: watch the process too.
+            ready = multiprocessing.connection.wait([self.conn, self.process.sentinel], timeout)
+            if not ready:
+                self.process.terminate()
+                raise RuntimeError(f'The optimizer did not finish within {timeout:g} seconds.')
+            if self.conn not in ready and not self.conn.poll(0):
+                raise EOFError
+            ok, value = self.conn.recv()
+            if self.cancelled:  # cancel() came as the result arrived
+                return None
+        except (EOFError, OSError, pickle.UnpicklingError):  # no result, or only part of one
+            if self.cancelled:
+                return None
+            raise RuntimeError('The optimizer stopped unexpectedly.') from None
+        finally:
+            self.conn.close()
+            self.child.close()
+            if self.started:
+                self.process.join(5)
+                if self.process.is_alive():
+                    self.process.kill()
+                    self.process.join(5)
+        if not ok:
+            raise RuntimeError(value)
+        return value
+
+    def cancel(self):
+        self.cancelled = True
+        if self.started:
+            self.process.terminate()
+
+
+def _page_to_pdf(page):
+    """Matrix from the page as shown (rotated, cropped, top-left origin) to PDF
+    space. It is MuPDF's own page transform, the one rendering uses;
+    ``page.transformation_matrix`` drops the crop box offset on rotated pages.
+    Same as ``outline_tools._page_to_pdf`` (#113).
+    """
+    ctm = fitz.mupdf.FzMatrix()
+    fitz.mupdf.pdf_page_transform(fitz.mupdf.pdf_page_from_fz_page(page.this), fitz.mupdf.FzRect(), ctm)
+    return ~fitz.Matrix(ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f)
+
+
+def _insert_upright_image(page, rect, **image):
+    """Draw an image upright in ``rect`` (unrotated page space, as ``app.rect()``
+    gives it) on a page of any /Rotate. ``insert_image`` reads its rect through
+    ``page.transformation_matrix``, so the target is built from the page as shown
+    with MuPDF's own transform instead of ``derotation_matrix``.
+    """
+    shown = fitz.Rect(rect) * page.rotation_matrix
+    target = shown * _page_to_pdf(page) * page.transformation_matrix
+    page.insert_image(target, keep_proportion=True, rotate=page.rotation, **image)
+
+
+def _ref(doc, xref, key):
+    kind, value = doc.xref_get_key(xref, key)
+    return int(value.split()[0]) if kind == 'xref' else 0
+
+
+def _bookmarks_to(doc, page_xrefs):
+    """Xrefs of the bookmarks that open one of these pages, parents before
+    children. Read with MuPDF's object calls: ``get_toc`` costs about as much
+    as removing a page from a long document."""
+    mu = fitz.mupdf
+    pdf = fitz._as_pdf_document(doc)
+
+    def page_of(item):
+        dest = mu.pdf_dict_gets(item, 'Dest')
+        if not dest.m_internal:
+            action = mu.pdf_dict_gets(item, 'A')
+            if mu.pdf_to_name(mu.pdf_dict_gets(action, 'S')) != 'GoTo':
+                return 0
+            dest = mu.pdf_dict_gets(action, 'D')
+        if mu.pdf_is_name(dest) or mu.pdf_is_string(dest):
+            dest = mu.pdf_lookup_dest(pdf, dest)
+        if mu.pdf_is_dict(dest):
+            dest = mu.pdf_dict_gets(dest, 'D')
+        page = mu.pdf_array_get(dest, 0) if mu.pdf_is_array(dest) else None
+        return mu.pdf_to_num(page) if page is not None and mu.pdf_is_indirect(page) else 0
+
+    found, seen = [], set()
+    stack = [mu.pdf_dict_gets(mu.pdf_dict_getp(mu.pdf_trailer(pdf), 'Root/Outlines'), 'First')]
+    while stack:
+        item = stack.pop()
+        while mu.pdf_is_dict(item) and mu.pdf_to_num(item) not in seen:
+            seen.add(mu.pdf_to_num(item))
+            if page_of(item) in page_xrefs:
+                found.append(mu.pdf_to_num(item))
+            stack.append(mu.pdf_dict_gets(item, 'Next'))
+            item = mu.pdf_dict_gets(item, 'First')
+    return found
+
+
+def _unlink_bookmark(doc, xref):
+    """Take an outline item out of its list; its children, if any, take its place."""
+    parent, prev, following = (_ref(doc, xref, key) for key in ('Parent', 'Prev', 'Next'))
+    first, last = _ref(doc, xref, 'First'), _ref(doc, xref, 'Last')
+    if first and last:
+        child = first
+        while child:
+            doc.xref_set_key(child, 'Parent', f'{parent} 0 R')
+            child = _ref(doc, child, 'Next') if child != last else 0
+        start, end = first, last
+    else:
+        start, end = following, prev
+    for owner, key, value in ((start, 'Prev', prev), (end, 'Next', following)):
+        if owner:
+            doc.xref_set_key(owner, key, f'{value} 0 R' if value else 'null')
+    for neighbour, key, value in ((prev, 'Next', start), (following, 'Prev', end)):
+        if neighbour:
+            doc.xref_set_key(neighbour, key, f'{value} 0 R' if value else 'null')
+    if parent:
+        if not prev:
+            doc.xref_set_key(parent, 'First', f'{start} 0 R' if start else 'null')
+        if not following:
+            doc.xref_set_key(parent, 'Last', f'{end} 0 R' if end else 'null')
+    for key in ('Parent', 'Prev', 'Next', 'First', 'Last'):
+        doc.xref_set_key(xref, key, 'null')
+
+
+def _recount(doc, xref):
+    """Rewrite each /Count below outline root ``xref`` that no longer matches its items."""
+    mu = fitz.mupdf
+    pdf = fitz._as_pdf_document(doc)
+    seen = set()
+
+    def visit(item, number, is_root):
+        # Returns how many items show below ``item`` when it is open.
+        shown, child = 0, mu.pdf_dict_gets(item, 'First')
+        while mu.pdf_is_dict(child) and mu.pdf_to_num(child) not in seen:
+            seen.add(mu.pdf_to_num(child))
+            below = visit(child, mu.pdf_to_num(child), False)
+            shown += 1 + (below if mu.pdf_to_int(mu.pdf_dict_gets(child, 'Count')) >= 0 else 0)
+            child = mu.pdf_dict_gets(child, 'Next')
+        count = mu.pdf_dict_gets(item, 'Count')
+        old = mu.pdf_to_int(count) if mu.pdf_is_int(count) else None
+        new = shown if is_root or not (old or 0) < 0 else -shown
+        if not shown and not is_root:
+            new = None
+        if new != old:
+            doc.xref_set_key(number, 'Count', 'null' if new is None else str(new))
+        return shown
+
+    if xref:
+        visit(mu.pdf_load_object(pdf, xref), xref, True)
 
 
 class PDF:
@@ -38,6 +299,20 @@ class PDF:
         if self.doc.needs_pass and not self.doc.authenticate(password):
             self.doc.close()
             raise ValueError('Incorrect password.')
+        source_pdf = bool(path and self.doc.is_pdf)
+        source_data = None
+        if source_pdf and sys.platform == 'win32':
+            # MuPDF's file handle prevents os.replace on Windows. Keep the original
+            # bytes as the undo base, while the working document owns no file lock.
+            try:
+                data = Path(path).read_bytes()
+                replacement = self.unlocked(data, password)
+                source_data = data
+            except BaseException:
+                self.doc.close()
+                raise
+            self.doc.close()
+            self.doc = replacement
         if path and not self.doc.is_pdf:
             data = self.doc.convert_to_pdf()
             self.doc.close()
@@ -45,13 +320,21 @@ class PDF:
         # Undo bookkeeping, see snapshot(). A plain PDF file is its own base,
         # read on the first edit; anything else gets one when it is first copied.
         self._base, self._tail, self._xrefs, self._changed, self._file = None, b'', 0, False, None
-        if path and self.doc.name:
+        if source_data is not None:
+            self._base, self._xrefs = source_data, self.doc.xref_length()
+        elif source_pdf:
             self._file = (path, self._signature(path))
 
     @staticmethod
     def _signature(path):
         stat = os.stat(path)
         return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    @staticmethod
+    def locked(path, password=''):
+        # True when the file needs a password and the given one does not open it.
+        with fitz.open(path) as probe:
+            return bool(probe.needs_pass and not probe.authenticate(password))
 
     def close(self):
         self.doc.close()
@@ -61,11 +344,26 @@ class PDF:
         # compression belong to Save as, not every mouse gesture or edit.
         return self.doc.tobytes(garbage=0, deflate=False)
 
-    def restore(self, data):
+    @staticmethod
+    def unlocked(data, password=''):
+        # Open and unlock a snapshot without touching any open document, so one
+        # that cannot be read leaves the current document as it is.
+        doc = fitz.open(stream=data, filetype='pdf')
+        if doc.needs_pass and not doc.authenticate(password):
+            doc.close()
+            raise ValueError('Incorrect password.')
+        return doc
+
+    def restore(self, data, password=''):
         # data is what bytes() or snapshot() returned.
-        base, tail = data if isinstance(data, tuple) else (data, b'')
+        base, tail = self._parts(data)
+        self.replace(self.unlocked(base + tail if tail else base, password), base, tail)
+
+    def replace(self, doc, base=None, tail=b''):
+        # base + tail are the bytes doc was opened from, the undo base; without
+        # them the next snapshot() takes one full copy.
         self.doc.close()
-        self.doc = fitz.open(stream=base + tail if tail else base, filetype='pdf')
+        self.doc = doc
         self._base, self._tail, self._xrefs, self._changed, self._file = base, tail, self.doc.xref_length(), False, None
 
     def snapshot(self):
@@ -87,8 +385,8 @@ class PDF:
                 pass
         tail = self._changes()
         if tail is None:
-            # No usable base (new, encrypted or repaired file, or renumbered by
-            # a garbage-collecting save): take one full copy and continue from it.
+            # No usable base (new, encrypted or repaired file): take one full
+            # copy and continue from it.
             data = self.bytes()
             self.restore(data)
             return data
@@ -180,7 +478,46 @@ class PDF:
                 mask |= flags
         return mask
 
+    def _collected_bytes(self, **options):
+        """A compacted copy (garbage=4, deflate) of the document as it is now.
+
+        Garbage collection renumbers the document it runs on, which would make
+        MuPDF's change record and the undo base unusable (#133, #138), so it runs
+        on a throwaway copy opened from snapshot(): the open document, its undo
+        base and its thumbnails stay as they are.
+        """
+        base, tail = self._parts(self.snapshot())
+        work = fitz.open(stream=base + tail if tail else base, filetype='pdf')
+        try:
+            chosen = dict(garbage=4, deflate=True)
+            chosen.update(options)
+            return work.tobytes(**chosen)
+        finally:
+            work.close()
+
+    @staticmethod
+    def _parts(step):
+        return step if isinstance(step, tuple) else (step, b'')
+
+    def snapshot_bytes(self, password=''):
+        # A compacted copy, encrypted when the open document is protected.
+        return self._collected_bytes(**self._save_options(password))
+
+    def snapshot_key(self, password=''):
+        # Two encrypted copies of the same content differ throughout, so version
+        # history recognises one already stored by the unencrypted content, keyed
+        # with the password. Without a password the snapshot's own bytes serve.
+        if not password:
+            return None
+        from versions import content_key
+        plain = self._collected_bytes(no_new_id=True, encryption=fitz.PDF_ENCRYPT_NONE)
+        return content_key(plain, password)
+
     def save(self, path, password='', owner_password='', permissions=None):
+        data = self._collected_bytes(**self._save_options(password, owner_password, permissions))
+        self._atomic_write(path, data)
+
+    def _save_options(self, password='', owner_password='', permissions=None):
         options = dict(garbage=4, deflate=True)
         if password:
             if permissions is None:  # no restrictions chosen: grant everything
@@ -188,16 +525,28 @@ class PDF:
             options.update(encryption=fitz.PDF_ENCRYPT_AES_256,
                            user_pw=password, owner_pw=owner_password or password,
                            permissions=permissions)
-        data = self.doc.tobytes(**options)
-        self._base = self._file = None  # garbage collection renumbered the open document
-        self._atomic_write(path, data)
+        return options
 
     @staticmethod
     def _atomic_write(path, data):
         # Atomic replacement avoids truncating a source PDF that is still open.
+        # Create the temp file like a plain open() would (0666 minus the umask),
+        # not mkstemp's 0600, and keep the old file's mode when overwriting.
         target = Path(path)
-        fd, tmp = tempfile.mkstemp(dir=target.parent, suffix='.pdf')
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+        while True:
+            tmp = str(target.parent / f'.{target.name}.{secrets.token_hex(6)}.tmp')
+            try:
+                fd = os.open(tmp, flags, 0o666)
+                break
+            except FileExistsError:
+                continue
         try:
+            if os.name != 'nt':  # Windows has no POSIX modes; leave it as before
+                try:
+                    os.fchmod(fd, stat.S_IMODE(os.stat(target).st_mode))
+                except OSError:
+                    pass  # new file, or a mode we may not set: keep the umask default
             with os.fdopen(fd, 'wb') as handle:
                 handle.write(data)
             os.replace(tmp, target)
@@ -206,54 +555,125 @@ class PDF:
                 os.unlink(tmp)
 
     def current_size(self):
-        data = self.doc.tobytes(garbage=4, deflate=True)
-        self._base = self._file = None  # garbage collection renumbered the open document
-        return len(data)
+        return len(self._collected_bytes(no_new_id=True))
 
-    def optimized_bytes(self, dpi=120, quality=70, downsample_images=True,
-                        subset_fonts=True, strip_metadata=False):
-        # Work on a copy so the open document is never mutated by optimization.
-        work = fitz.open('pdf', self.doc.tobytes())
+    @staticmethod
+    def optimize_data(data, dpi=120, quality=70, downsample_images=True,
+                      subset_fonts=True, strip_metadata=False):
+        """Optimize PDF bytes. Returns (bytes, images, reduced): how many page
+        images there are and how many of them came out with fewer pixels."""
+        work = fitz.open('pdf', data)
         try:
             if strip_metadata:
                 work.set_metadata({})
                 work.del_xml_metadata()
+            images = reduced = 0
             if downsample_images:
+                def sizes():
+                    return [image[2:4] for page in work for image in page.get_images()]
+                before = sizes()
                 # Downsample images meaningfully above the target DPI (Acrobat uses
                 # a ~1.5x threshold) down to it, re-encoding at the chosen quality.
+                # MuPDF only halves an image, and only while half stays at or above
+                # the target: a 200 DPI scan is left alone at 120 DPI.
                 work.rewrite_images(dpi_threshold=max(dpi + 1, round(dpi * 1.5)), dpi_target=dpi,
                                     quality=quality, lossy=True, lossless=True)
+                images = len(before)
+                reduced = sum(a != b for a, b in zip(before, sizes()))
             if subset_fonts:
                 try:
                     work.subset_fonts()
                 except Exception:
                     pass  # subsetting can fail on unusual fonts; skip rather than abort
-            return work.tobytes(garbage=4, deflate=True, clean=True)
+            return work.tobytes(garbage=4, deflate=True, clean=True), images, reduced
         finally:
             work.close()
+
+    def optimized_bytes(self, **options):
+        # Work on a copy so the open document is never mutated by optimization.
+        return self.optimize_data(self.doc.tobytes(no_new_id=True), **options)[0]
 
     def optimize(self, path, **options):
         data = self.optimized_bytes(**options)
         self._atomic_write(path, data)
         return len(data)
 
-    def merge(self, paths):
-        for path in paths:
-            source = PDF(path)
-            try:
+    def merge(self, paths, passwords=None):
+        # Open every source before adding a page, so one that cannot be opened
+        # leaves this document as it was.
+        passwords = passwords or {}
+        sources = []
+        try:
+            for path in paths:
+                sources.append(PDF(path, passwords.get(path, '')))
+            for source in sources:
+                first_page = len(self.doc)
                 self.doc.insert_pdf(source.doc)
-            finally:
+                append_bookmarks(self.doc, copied_bookmarks(source.doc, first_page))
+        finally:
+            for source in sources:
                 source.close()
 
+    @staticmethod
+    def compress_files(paths, targets, passwords=None):
+        # Batch compress. A file's encryption is written back as it is, so the
+        # copy opens with exactly the passwords that open the source (open
+        # password, permissions password, or none) and keeps its restrictions.
+        # A file that cannot be compressed is skipped and the rest still run.
+        passwords = passwords or {}
+        written, skipped = [], []
+        for path, target in zip(paths, targets):
+            try:
+                pdf = PDF(path, passwords.get(path, ''))
+                try:
+                    # Nothing may read doc.needs_pass between opening and this
+                    # write: it retries the empty password, which replaces the
+                    # key, and the copy's pages would be written unreadable.
+                    PDF._atomic_write(target, pdf.doc.tobytes(garbage=4, deflate=True,
+                                                              encryption=fitz.PDF_ENCRYPT_KEEP))
+                finally:
+                    pdf.close()
+                written.append(target)
+            except Exception:
+                skipped.append(path)
+        return written, skipped
+
     def select(self, spec):
-        self.doc.select(page_numbers(spec, len(self.doc)))
+        pages = page_numbers(spec, len(self.doc))
+        self._drop_bookmarks_to(set(range(len(self.doc))) - set(pages))
+        self.doc.select(pages)
+
+    def delete_page(self, index):
+        # doc.delete_page, not doc.select: select also drops the catalog's
+        # /AcroForm, /Names /EmbeddedFiles and /JavaScript, /Dests, /PageLabels,
+        # /OpenAction, /MarkInfo, /Lang, /ViewerPreferences and XMP metadata.
+        self._drop_bookmarks_to({index})
+        self.doc.delete_page(index)
+
+    def _drop_bookmarks_to(self, indexes):
+        """Take out each bookmark that opens one of these 0-based pages.
+
+        Its children take its place, so none is left opening nothing and none
+        to a kept page is lost. ``doc.delete_page`` keeps them all, opening
+        nothing; ``doc.select`` keeps a parent with surviving children, opening
+        nothing, and loses grandchildren.
+        """
+        dead = _bookmarks_to(self.doc, {self.doc.page_xref(i) for i in indexes})
+        for xref in dead:
+            _unlink_bookmark(self.doc, xref)
+        if dead:
+            _recount(self.doc, _ref(self.doc, self.doc.pdf_catalog(), 'Outlines'))
 
     def split(self, folder):
+        # Copying a page into a new file can empty the source's form field table
+        # (PyMuPDF insert_pdf, when the table is an indirect object, as it is after
+        # Merge). Later pages then lose their fields and the open document stops
+        # being a form, so each page is copied from its own throwaway source.
+        data = self.bytes()
         for index in range(len(self.doc)):
-            out = fitz.open()
-            out.insert_pdf(self.doc, from_page=index, to_page=index)
-            out.save(str(Path(folder) / f'page-{index + 1:04d}.pdf'))
-            out.close()
+            with fitz.open(stream=data, filetype='pdf') as source, fitz.open() as out:
+                out.insert_pdf(source, from_page=index, to_page=index)
+                out.save(str(Path(folder) / f'page-{index + 1:04d}.pdf'))
 
     def insert_text(self, index, rect, text, size=12):
         page = self.doc[index]
@@ -284,16 +704,134 @@ class PDF:
     def redact(self, index, rect):
         page = self.doc[index]
         page.add_redact_annot(rect, fill=(0, 0, 0))
+        removed = purge_overlays(page)
         apply_redactions(page, images=2, graphics=2, text=0)
+        return removed  # (form fields, comments) deleted with the area
+
+    def redact_quads(self, index, quads):
+        # Selected-text redaction: glyphs only, images and graphics stay.
+        page = self.doc[index]
+        for quad in quads:
+            page.add_redact_annot(quad.rect + (0.05, 0.05, -0.05, -0.05), fill=(0, 0, 0))
+        removed = purge_overlays(page)
+        apply_redactions(page, images=0, graphics=0, text=0)
+        return removed
 
     def sanitize(self):
         self.doc.set_metadata({})
         self.doc.del_xml_metadata()
-        for name in self.doc.embfile_names():
+        names = self.doc.embfile_names()
+        for name in names:
             self.doc.embfile_del(name)
+        # Files can also be pinned to a page as an annotation (the paperclip icon).
+        on_pages = 0
+        for page in self.doc:
+            for annot in list(page.annots(types=[fitz.PDF_ANNOT_FILE_ATTACHMENT])):
+                page.delete_annot(annot)
+                on_pages += 1
+        return {'document': len(names), 'pages': on_pages}
+
+    @staticmethod
+    def create_signing_id(path, common_name, password, organization='', days=3650):
+        # Generate a self-signed digital ID (key + certificate) as a PKCS#12 file.
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives.serialization import pkcs12
+        if not common_name.strip():
+            raise ValueError('Enter a name for the digital ID.')
+        if not password:
+            raise ValueError('Set a password to protect the digital ID.')
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        attributes = [x509.NameAttribute(NameOID.COMMON_NAME, common_name.strip())]
+        if organization.strip():
+            attributes.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, organization.strip()))
+        name = x509.Name(attributes)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=days))
+                .sign(key, hashes.SHA256()))
+        data = pkcs12.serialize_key_and_certificates(
+            common_name.strip().encode()[:30] or b'OpenPDF ID', key, cert, None,
+            serialization.BestAvailableEncryption(password.encode()))
+        Path(path).write_bytes(data)
+
+    def is_signed(self):
+        # True if the document carries an applied certificate signature. Editing
+        # and re-saving in OpenPDF rewrites the file and would remove it.
+        for page in self.doc:
+            for widget in (page.widgets() or []):
+                if widget.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE and getattr(widget, 'is_signed', False):
+                    return True
+        return False
+
+    def sign(self, output_path, pkcs12_path, password, field_name='Signature1', reason='', location=''):
+        from pyhanko.sign import signers
+        from pyhanko.sign.signers import SimpleSigner
+        from pyhanko.sign.fields import SigFieldSpec
+        from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+        try:
+            signer = SimpleSigner.load_pkcs12(pkcs12_path, passphrase=password.encode())
+        except Exception:
+            raise ValueError('Could not open the digital ID. Check the file and password.') from None
+        if signer is None:
+            raise ValueError('Could not open the digital ID. Check the file and password.')
+        meta = signers.PdfSignatureMetadata(field_name=field_name or 'Signature1',
+                                            reason=reason or None, location=location or None)
+        if not len(self.doc):
+            raise ValueError('Add a page before signing the document.')
+        # Collect on a copy: signing must not mutate the working document or its undo base.
+        writer = IncrementalPdfFileWriter(io.BytesIO(self._collected_bytes()))
+        page = self.doc[0]
+        width, height = page.rect.width, page.rect.height
+        margin_x, margin_y = min(36, width / 10), min(36, height / 10)
+        shown = fitz.Rect(margin_x, height - margin_y - min(72, height * .8),
+                          margin_x + min(264, width * .8), height - margin_y)
+        box = tuple(shown * _page_to_pdf(page))
+        pdf_signer = signers.PdfSigner(meta, signer=signer,
+            new_field_spec=SigFieldSpec(meta.field_name, on_page=0, box=box))
+        signed = pdf_signer.sign_pdf(writer, existing_fields_only=False)
+        self._atomic_write(output_path, signed.getvalue())
+
+    @staticmethod
+    def verify_signatures(data):
+        # Verify the raw signed bytes directly: re-serializing through the editor
+        # would change the file and break every signature's byte range. Reports
+        # integrity and signer; trust (chain to a CA) is not asserted, so
+        # self-signed IDs read as valid-but-untrusted.
+        import logging
+        from pyhanko.pdf_utils.reader import PdfFileReader
+        from pyhanko.sign.validation import validate_pdf_signature
+        from pyhanko.sign.validation.status import SignatureCoverageLevel
+        from pyhanko_certvalidator import ValidationContext
+        # Self-signed IDs can't chain to a CA; that's expected here, so keep the
+        # library's trust-path failures out of the console.
+        for logger in ('pyhanko', 'pyhanko_certvalidator'):
+            logging.getLogger(logger).setLevel(logging.CRITICAL)
+        context = ValidationContext(trust_roots=[], allow_fetching=False)
+        results = []
+        reader = PdfFileReader(io.BytesIO(data))
+        for sig in reader.embedded_signatures:
+            try:
+                status = validate_pdf_signature(sig, context)
+                signer = status.signing_cert.subject.native.get('common_name', 'Unknown')
+                # "Unmodified" means the signed bytes are intact AND nothing was
+                # appended after signing (an incremental edit lowers the coverage).
+                unmodified = bool(status.intact) and status.coverage == SignatureCoverageLevel.ENTIRE_FILE
+                results.append({'field': sig.field_name, 'signer': signer,
+                                'intact': unmodified, 'valid': bool(status.valid)})
+            except Exception as error:
+                results.append({'field': getattr(sig, 'field_name', '?'), 'signer': 'Unknown',
+                                'intact': False, 'valid': False, 'error': str(error)})
+        return results
 
     def add_image(self, index, rect, path):
-        self.doc[index].insert_image(rect, filename=str(path), keep_proportion=True)
+        _insert_upright_image(self.doc[index], rect, filename=str(path))
+
+    def add_signature(self, index, rect, png):
+        _insert_upright_image(self.doc[index], rect, stream=png)
 
     def highlight(self, index, text):
         page = self.doc[index]
@@ -332,7 +870,7 @@ class PDF:
         if not text.strip():
             raise ValueError('Enter callout text.')
         page = self.doc[index]
-        annot = page.add_freetext_annot(rect, text, fontsize=size)
+        annot = page.add_freetext_annot(rect, text, fontsize=size, rotate=page.rotation)
         annot.set_info(title=author)
         annot.update()
         return annot
@@ -340,7 +878,9 @@ class PDF:
     def shape(self, index, kind, rect, color=(0.16, 0.16, 0.55), width=1.5, author='OpenPDF'):
         page = self.doc[index]
         if kind in ('line', 'arrow'):
-            annot = page.add_line_annot(rect.tl, rect.br)
+            # Run from the top left to the bottom right of the area as shown.
+            shown = fitz.Rect(rect) * page.rotation_matrix
+            annot = page.add_line_annot(shown.tl * page.derotation_matrix, shown.br * page.derotation_matrix)
             if kind == 'arrow':
                 annot.set_line_ends(fitz.PDF_ANNOT_LE_NONE, fitz.PDF_ANNOT_LE_OPEN_ARROW)
         elif kind == 'rectangle':
@@ -364,31 +904,93 @@ class PDF:
         if not 0 <= stamp_id < len(self.STAMPS):
             raise ValueError('Unknown stamp.')
         page = self.doc[index]
+        rect = fitz.Rect(rect)
+        if page.rotation:
+            # MuPDF fits the stamp to the rect's unrotated width and height, then
+            # turns it with /Rotate: give it the area's size as shown, same centre.
+            shown = rect * page.rotation_matrix
+            centre = (rect.tl + rect.br) / 2
+            rect = fitz.Rect(centre, centre) + (-shown.width / 2, -shown.height / 2, shown.width / 2, shown.height / 2)
         annot = page.add_stamp_annot(rect, stamp=stamp_id)
+        if page.rotation:
+            annot.set_rotation(page.rotation)
         annot.set_info(title=author)
         annot.update()
+        if page.rotation:
+            # MuPDF leaves a rotated stamp flagged for a new appearance, and
+            # redrawing it from the rotated Rect shrinks it, which the next
+            # annotation added to the page would trigger. This one is final.
+            fitz.mupdf.pdf_set_annot_resynthesised(annot.this)
         return annot
 
     def annotations(self):
         # Every markup/shape/note/stamp/ink annotation across the document.
         items = []
+        listed = self._listed_comments()
         for index in range(len(self.doc)):
             page = self.doc[index]  # hold the page; annots die with their parent
-            for annot in page.annots():
-                info = annot.info
-                items.append({'page': index, 'kind': annot.type[1],
-                              'text': info.get('content', '') or '',
-                              'author': info.get('title', '') or '',
-                              'rect': tuple(annot.rect), 'xref': annot.xref})
+            for place, annot in enumerate(page.annots()):
+                kind, text, author, _, _ = listed[index][1][place]
+                items.append({'page': index, 'kind': kind, 'text': text, 'author': author,
+                              'rect': tuple(annot.rect), 'xref': annot.xref, 'index': place, 'listed': listed})
         return items
 
-    def delete_annotation(self, index, xref):
+    def _listed_comments(self):
+        # Per page: a checksum of the page's content, and for each comment what
+        # identifies it across a save (type, text, author, position, name).
+        # Object numbers are left out; a save with garbage collection changes
+        # them. Pages without comments need no checksum.
+        def position(annot):
+            # The stored /Rect: unlike annot.rect it does not move when the page is rotated.
+            try:
+                stored = tuple(float(v) for v in self.doc.xref_get_key(annot.xref, 'Rect')[1].strip('[]').split())
+            except ValueError:
+                stored = ()
+            return stored if len(stored) == 4 else tuple(annot.rect)
+
+        pages = []
+        for index in range(len(self.doc)):
+            page = self.doc[index]
+            keys = tuple((annot.type[1], annot.info.get('content', '') or '',
+                          annot.info.get('title', '') or '', position(annot),
+                          annot.info.get('id', '') or '') for annot in page.annots())
+            pages.append((zlib.crc32(page.read_contents()) if keys else 0, keys))
+        return tuple(pages)
+
+    @staticmethod
+    def _same_comment(a, b):
+        return (a[:3] == b[:3] and a[4] == b[4]
+                and all(abs(x - y) < 0.01 for x, y in zip(a[3], b[3])))
+
+    def delete_annotation(self, row):
+        """Delete the comment a row from annotations() stands for.
+
+        The row may have been held while the document was saved (which changes
+        object numbers) or edited. Returns the page the comment was deleted
+        from, or None when it is no longer in the document. Raises ValueError,
+        deleting nothing, when the row cannot be tied to exactly one comment.
+        """
+        same = self._same_comment
+        then, now = row['listed'], self._listed_comments()
+        if len(then) == len(now) and all(a[0] == b[0] and len(a[1]) == len(b[1]) and all(map(same, a[1], b[1]))
+                                         for a, b in zip(then, now)):
+            # No comment changed and no page with comments moved or changed
+            # since the row was read, so its place is exact, also among
+            # identical comments.
+            index, place = row['page'], row['index']
+        else:
+            key = then[row['page']][1][row['index']]
+            found = [(index, place) for index, (_, keys) in enumerate(now)
+                     for place, other in enumerate(keys) if same(key, other)]
+            if not found:
+                return None
+            if len(found) != 1 or sum(same(key, other) for _, keys in then for other in keys) != 1:
+                raise ValueError('The document changed and this row now fits more than one comment. '
+                                 'Nothing was deleted.')
+            index, place = found[0]
         page = self.doc[index]
-        for annot in page.annots():
-            if annot.xref == xref:
-                page.delete_annot(annot)
-                return True
-        return False
+        page.delete_annot(list(page.annots())[place])
+        return index
 
     # Supported interactive field types. Radio groups need a parent-field
     # structure PyMuPDF's add_widget does not build, so they are not offered yet.
@@ -431,20 +1033,32 @@ class PDF:
         return [(i, w.field_name, w.field_value, w.field_type, list(w.choice_values or []))
                 for i, p in enumerate(self.doc) for w in (p.widgets() or [])]
 
+    _FILLABLE = (fitz.PDF_WIDGET_TYPE_TEXT, fitz.PDF_WIDGET_TYPE_CHECKBOX,
+                 fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX)
+
+    def _field_answer(self, widget, value, own_on_state=False):
+        # The value a field takes for an answer; one rule for Fill fields and Import data.
+        if widget.field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
+            answer, on = str(value).lower(), widget.on_state()
+            # Exported data names a ticked box by its own on-state, which need not be a yes word.
+            ticked = answer in ('yes', 'true', '1', 'on') or (own_on_state and answer == str(on).lower())
+            return on if ticked else 'Off'
+        if widget.field_type in (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX):
+            # An option is a name or, in forms from other tools, an (export, display) pair.
+            options = [(o, o) if isinstance(o, str) else tuple(o) for o in (widget.choice_values or [])]
+            # An editable dropdown also holds text typed outside its options.
+            typed = (widget.field_type == fitz.PDF_WIDGET_TYPE_COMBOBOX
+                     and (widget.field_flags or 0) & fitz.PDF_CH_FIELD_IS_EDIT)
+            if value and options and not typed and not any(value in option for option in options):
+                raise ValueError(f'{value!r} is not one of: {", ".join(str(o[-1]) for o in options)}')
+        return value
+
     def fill_field(self, index, name, value):
         for w in self.doc[index].widgets() or []:
             if w.field_name == name:
-                if w.field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
-                    w.field_value = w.on_state() if str(value).lower() in ('yes', 'true', '1', 'on') else 'Off'
-                elif w.field_type == fitz.PDF_WIDGET_TYPE_TEXT:
-                    w.field_value = value
-                elif w.field_type in (fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX):
-                    options = w.choice_values or []
-                    if value and options and value not in options:
-                        raise ValueError(f'{value!r} is not one of: {", ".join(options)}')
-                    w.field_value = value
-                else:
+                if w.field_type not in self._FILLABLE:
                     raise ValueError('This field type cannot be filled here.')
+                w.field_value = self._field_answer(w, value)
                 w.update()
                 return
         raise ValueError('Field not found.')
@@ -459,38 +1073,67 @@ class PDF:
         root = ET.Element(f'{{{ns}}}xfdf')
         container = ET.SubElement(root, f'{{{ns}}}fields')
         count = 0
+        groups = {}  # the <field> element of each group of fields, by the names leading to it
         for page in self.doc:
             for w in (page.widgets() or []):
                 if w.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
                     continue
-                field = ET.SubElement(container, f'{{{ns}}}field')
-                field.set('name', w.field_name)
+                # XFDF nests grouped fields: applicant.name is a "name" field inside an "applicant" field.
+                parts = tuple(w.field_name.split('.'))
+                if not all(parts):  # a name with an empty part cannot be split into nested names
+                    parts = (w.field_name,)
+                parent = container
+                for depth in range(1, len(parts)):
+                    if parts[:depth] not in groups:
+                        groups[parts[:depth]] = ET.SubElement(parent, f'{{{ns}}}field')
+                        groups[parts[:depth]].set('name', parts[depth - 1])
+                    parent = groups[parts[:depth]]
+                field = ET.SubElement(parent, f'{{{ns}}}field')
+                field.set('name', parts[-1])
                 value = ET.SubElement(field, f'{{{ns}}}value')
                 value.text = '' if w.field_value is None else str(w.field_value)
                 count += 1
         ET.ElementTree(root).write(str(path), encoding='utf-8', xml_declaration=True)
         return count
 
-    def import_form_data(self, path):
+    def import_form_data(self, path, refused=None):
         # Accept XFDF from OpenPDF or Acrobat (namespaced or not) and apply by name.
+        # A value its field cannot hold is skipped and added to `refused` as (name, reason);
+        # the other values still apply. Returns the number of fields set.
         import xml.etree.ElementTree as ET
         local = lambda tag: tag.rsplit('}', 1)[-1]
-        tree = ET.parse(str(path))  # local, user-selected file
+        try:
+            tree = ET.parse(str(path))  # local, user-selected file
+        except (ET.ParseError, ValueError, LookupError):  # not XML, cut off, or wrongly encoded
+            raise ValueError('This is not an XFDF file.') from None
+        # The root element decides: other XML can hold <field> elements too (a database dump, a web form),
+        # and an XFDF with no fields (an empty form's export) is still XFDF.
+        if local(tree.getroot().tag) != 'xfdf':
+            raise ValueError('This is not an XFDF file.')
+        # XFDF writes a grouped field (applicant.name) as nested <field> elements, each holding its
+        # partial name, so a field's full name is its ancestors' names and its own joined with dots.
+        # A <field> with no <value> (a group) sets nothing.
         values = {}
-        for element in tree.iter():
+        pending = [(tree.getroot(), '')]
+        while pending:  # document order, so a later entry for the same name wins
+            element, prefix = pending.pop()
             if local(element.tag) == 'field' and element.get('name'):
+                prefix = f'{prefix}.{element.get("name")}' if prefix else element.get('name')
                 value_el = next((c for c in element if local(c.tag) == 'value'), None)
-                values[element.get('name')] = (value_el.text or '') if value_el is not None else ''
+                if value_el is not None:
+                    values[prefix] = value_el.text or ''
+            pending.extend((child, prefix) for child in reversed(element))
         applied = 0
         for page in self.doc:
             for w in (page.widgets() or []):
                 if w.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE or w.field_name not in values:
                     continue
-                val = values[w.field_name]
-                if w.field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
-                    w.field_value = w.on_state() if val not in ('', 'Off', 'off') else 'Off'
-                else:
-                    w.field_value = val
+                try:
+                    w.field_value = self._field_answer(w, values[w.field_name], own_on_state=True)
+                except ValueError as error:
+                    if refused is not None:
+                        refused.append((w.field_name, str(error)))
+                    continue
                 w.update()
                 applied += 1
         return applied
@@ -531,6 +1174,13 @@ class PDF:
         y = margin if band in ('header', 'top') else page.rect.height - margin
         self._stamp_text(page, (x, y), text, fontsize=size, fontname=font, color=color)
 
+    @staticmethod
+    def _require_stampable(text):
+        # The built-in fonts stamp only printable Latin-1; anything else lands on
+        # the page as a dot or another glyph, so refuse it before any page changes.
+        if any(ord(c) < 32 or 0x7f <= ord(c) <= 0x9f or ord(c) > 255 for c in text):
+            raise ValueError('Header, footer and Bates text currently supports Latin-1 characters only.')
+
     def apply_header_footer(self, slots, filename='', size=10, color=(0, 0, 0),
                             font='helv', margin=36, first=None, last=None):
         if not any((slots.get(k) or '').strip() for k in self.HEADER_FOOTER_SLOTS):
@@ -541,6 +1191,8 @@ class PDF:
         def expand(template, index):
             return (template.replace('<page>', str(index + 1)).replace('<pages>', str(total))
                             .replace('<date>', today).replace('<filename>', filename))
+        for template in (slots.get(k) or '' for k in self.HEADER_FOOTER_SLOTS):
+            self._require_stampable(expand(template.strip(), first))
         for index in range(first, last + 1):
             page = self.doc[index]
             for slot in self.HEADER_FOOTER_SLOTS:
@@ -560,6 +1212,7 @@ class PDF:
             raise ValueError('Use at least one digit.')
         if position not in self.BATES_POSITIONS:
             raise ValueError('Unknown Bates position.')
+        self._require_stampable(f'{prefix}{suffix}')
         first, last = self._range(first, last)
         band, align = position.split('-')
         counter = start
@@ -601,11 +1254,11 @@ class PDF:
                     out.add_paragraph(block[4])
         out.save(path)
 
-    def compare(self, other_path, output):
-        other = PDF(other_path)
+    def compare(self, other_path, output, password=''):
+        other = PDF(other_path, password)
         try:
-            left = '\n'.join(p.get_text(sort=True) for p in self.doc).splitlines()
-            right = '\n'.join(p.get_text(sort=True) for p in other.doc).splitlines()
+            left = '\n'.join(layout_text(p) for p in self.doc).splitlines()
+            right = '\n'.join(layout_text(p) for p in other.doc).splitlines()
             result = difflib.HtmlDiff(wrapcolumn=80).make_file(
                 left, right, fromdesc='Current document', todesc=html.escape(Path(other_path).name))
             Path(output).write_text(result, encoding='utf-8')
@@ -647,6 +1300,15 @@ class PDF:
             self.restore(out.tobytes())
         finally:
             out.close()
+
+
+def sanitize_status(removed):
+    """Status line for PDF.sanitize(): it names only what was removed."""
+    total = removed['document'] + removed['pages']
+    if not total:
+        return 'Document metadata removed. No attached files found.'
+    pinned = f" ({removed['pages']} pinned to pages)" if removed['pages'] else ''
+    return f'Document metadata and {total} attached file(s) removed{pinned}.'
 
 
 def images_to_pdf(paths, output):

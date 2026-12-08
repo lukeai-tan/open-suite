@@ -2,12 +2,12 @@ import { sanitizeHtml } from '../render/richtext';
 import PptxGenJS from 'pptxgenjs';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import { getFontEmbedCSS, toJpeg, toPng } from 'html-to-image';
+import { getFontEmbedCSS, toCanvas, toSvg } from 'html-to-image';
 import JSZip from 'jszip';
 import type { Asset, Background, ChartElement, Deck, ImageElement, ShapeElement, SlideElement, TableElement, TextElement, Theme } from '../model/types';
 import { applyTokens, getLayout, resolveElement, slideBackground } from '../model/resolve';
 import { chartPalette, resolveColor, resolveFont, toHex } from '../model/theme';
-import { ptPerPx as slidePtPerPx, slideInches } from '../model/units';
+import { chartPt, ptPerPx as slidePtPerPx, slideInches, tablePt, textPt } from '../model/units';
 import { SlideView } from '../render/SlideView';
 import { chartColors } from '../render/ChartView';
 import { downloadBlob, safeFilename } from './deckfile';
@@ -83,7 +83,7 @@ export function htmlToRuns(html: string, base: RunBase, ptPerPx: number, theme: 
       const h = toHex(st.color);
       if (h) s.color = h.slice(1).toUpperCase();
     }
-    if (st.fontSize && st.fontSize.endsWith('px')) s.fontSize = Math.round(parseFloat(st.fontSize) * ptPerPx * 10) / 10;
+    if (st.fontSize && st.fontSize.endsWith('px')) s.fontSize = textPt(parseFloat(st.fontSize), ptPerPx);
     if (st.fontFamily) s.fontFace = st.fontFamily.split(',')[0].replace(/["']/g, '').trim();
     el.childNodes.forEach((c) => walk(c, s, out));
   };
@@ -194,8 +194,12 @@ async function backgroundImage(bg: Background, deck: Deck, pxW: number, pxH: num
     const cx = c.width / 2;
     const cy = c.height / 2;
     const g = ctx.createLinearGradient(cx - (Math.cos(a) * len) / 2, cy - (Math.sin(a) * len) / 2, cx + (Math.cos(a) * len) / 2, cy + (Math.sin(a) * len) / 2);
-    g.addColorStop(0, resolveColor(bg.from, deck.theme));
-    g.addColorStop(1, resolveColor(bg.to, deck.theme));
+    try {
+      g.addColorStop(0, resolveColor(bg.from, deck.theme));
+      g.addColorStop(1, resolveColor(bg.to, deck.theme));
+    } catch {
+      return null; // a colour the browser can't read: no background, as the editor draws it
+    }
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, c.width, c.height);
     return c.toDataURL('image/png');
@@ -204,9 +208,11 @@ async function backgroundImage(bg: Background, deck: Deck, pxW: number, pxH: num
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, c.width, c.height);
   if (asset) {
-    const img = await loadImg(asset.dataUrl);
-    const s = Math.max(c.width / img.naturalWidth, c.height / img.naturalHeight);
-    ctx.drawImage(img, (c.width - img.naturalWidth * s) / 2, (c.height - img.naturalHeight * s) / 2, img.naturalWidth * s, img.naturalHeight * s);
+    const img = await loadImg(asset.dataUrl).catch(() => null); // an image that can't be read is left out, as the editor does
+    if (img) {
+      const s = Math.max(c.width / img.naturalWidth, c.height / img.naturalHeight);
+      ctx.drawImage(img, (c.width - img.naturalWidth * s) / 2, (c.height - img.naturalHeight * s) / 2, img.naturalWidth * s, img.naturalHeight * s);
+    }
   }
   ctx.fillStyle = `rgba(0,0,0,${bg.dim})`;
   ctx.fillRect(0, 0, c.width, c.height);
@@ -262,7 +268,9 @@ export async function buildPptx(deck: Deck): Promise<PptxGenJS> {
         const key = `${asset.id}|${el.w}|${el.h}|${el.fit}|${el.radius}|${JSON.stringify(el.filters)}`;
         let data = bakeCache.get(key);
         if (!data) {
-          data = await bakeImage(asset, el);
+          const baked = await bakeImage(asset, el).catch(() => null);
+          if (!baked) continue; // an image that can't be read is left out
+          data = baked;
           bakeCache.set(key, data);
         }
         s.addImage({ data, ...pos, altText: xmlSafe(el.alt ?? '') || undefined, transparency } as PptxGenJS.ImageProps);
@@ -284,7 +292,7 @@ function addText(s: PptxGenJS.Slide, el: TextElement, pos: Pos, theme: Theme, pt
   const st = el.style;
   const base: RunBase = {
     fontFace: resolveFont(st.fontFamily, theme),
-    fontSize: Math.round(st.fontSize * ptPerPx * 10) / 10,
+    fontSize: textPt(st.fontSize, ptPerPx),
     color: hex6(st.color, theme) ?? '000000',
     bold: st.bold,
     italic: st.italic,
@@ -339,11 +347,12 @@ function addChart(pptx: PptxGenJS, s: PptxGenJS.Slide, el: ChartElement, pos: Po
   };
   const isPie = el.chartType === 'pie' || el.chartType === 'doughnut';
   const series = isPie ? el.data.series.slice(0, 1) : el.data.series;
+  if (!series.length) return; // nothing to plot, and PowerPoint has no chart without a series
   const labels = el.data.labels.map(xmlSafe);
   const data = series.map((sr) => ({ name: xmlSafe(sr.name), labels, values: el.data.labels.map((_, i) => sr.values[i] ?? 0) }));
   const colors = chartColors(el, theme).map((c) => (toHex(c) ?? '#000000').slice(1).toUpperCase());
   const text = hex6(el.textColor, theme) ?? '333333';
-  const fs = Math.max(6, Math.round(el.fontSize * ptPerPx * 0.85));
+  const fs = chartPt(el.fontSize, ptPerPx);
   const face = resolveFont(el.fontFamily, theme);
   s.addChart(types[el.chartType], data, {
     x: pos.x,
@@ -386,6 +395,7 @@ function addChart(pptx: PptxGenJS, s: PptxGenJS.Slide, el: ChartElement, pos: Po
 }
 
 function addTable(s: PptxGenJS.Slide, el: TableElement, pos: Pos, theme: Theme, ptPerPx: number) {
+  if (!el.rows.length) return; // PowerPoint has no table without a row
   const st = el.style;
   const cols = Math.max(1, ...el.rows.map((r) => r.length));
   const border = hex6(st.borderColor, theme);
@@ -409,7 +419,7 @@ function addTable(s: PptxGenJS.Slide, el: TableElement, pos: Pos, theme: Theme, 
     colW: Array(cols).fill(pos.w / cols),
     rowH: pos.h / Math.max(1, el.rows.length),
     fontFace: resolveFont(st.fontFamily, theme),
-    fontSize: Math.max(6, Math.round(st.fontSize * ptPerPx * 10) / 10),
+    fontSize: tablePt(st.fontSize, ptPerPx),
     color: hex6(st.color, theme),
     valign: 'middle',
     border: border ? { type: 'solid', pt: 1, color: border } : { type: 'none' },
@@ -427,46 +437,207 @@ export async function exportPptx(deck: Deck) {
 // Image and PDF export: render slides offscreen exactly as the editor draws them.
 // ---------------------------------------------------------------------------
 
-async function renderSlides<T>(deck: Deck, indices: number[], capture: (node: HTMLElement, fontEmbedCSS: string) => Promise<T>): Promise<T[]> {
+export interface ExportJob {
+  signal?: AbortSignal;
+  onProgress?: (done: number, total: number) => void;
+}
+
+let job: ExportJob = {};
+
+/** Runs an image or PDF export with progress reports and a way to cancel it. One export runs at a time. */
+export async function withExportJob<T>(next: ExportJob, run: () => Promise<T>): Promise<T> {
+  job = next;
+  try {
+    return await run();
+  } finally {
+    job = {};
+  }
+}
+
+type CaptureOptions = NonNullable<Parameters<typeof toCanvas>[1]>;
+
+// html-to-image copies every computed CSS property, about 500 of them, onto every element it
+// clones. A slide needs only the properties whose value differs from what the element gets with
+// no styles at all, so each slide is captured with that shorter list. html-to-image keeps the
+// first list it is given for as long as the page lives, hence one array that is refilled.
+const styleProps: string[] = [];
+let allStyleProps: string[] = [];
+let refillWorks: boolean | undefined;
+let unstyled: { frame: HTMLIFrameElement; byTag: Map<string, string[]> } | null = null;
+
+async function openUnstyled(host: HTMLElement) {
+  allStyleProps = Array.from(getComputedStyle(document.documentElement));
+  if (refillWorks === undefined) {
+    // Checked once: a version of html-to-image that copies the list would be stuck with the full one, which is slow but right.
+    const probe = host.appendChild(document.createElement('i'));
+    styleProps.splice(0, Infinity, ...allStyleProps);
+    await toSvg(probe, { includeStyleProperties: styleProps, skipFonts: true });
+    styleProps.splice(0, Infinity, 'opacity');
+    const svg = decodeURIComponent(await toSvg(probe, { includeStyleProperties: styleProps, skipFonts: true }));
+    refillWorks = svg.includes('opacity') && !svg.includes('display');
+    probe.remove();
+  }
+  // An empty document: its elements show the browser's own defaults for each tag.
+  const frame = host.appendChild(document.createElement('iframe'));
+  frame.style.cssText = 'position:absolute;width:0;height:0;border:0;visibility:hidden;';
+  const doc = frame.contentDocument!;
+  doc.open();
+  doc.write('<!doctype html><body>');
+  doc.close();
+  unstyled = { frame, byTag: new Map() };
+}
+
+function unstyledValues(el: Element): string[] {
+  const { frame, byTag } = unstyled!;
+  const tag = `${el.namespaceURI} ${el.localName}`;
+  let values = byTag.get(tag);
+  if (!values) {
+    const doc = frame.contentDocument!;
+    const probe = doc.body.appendChild(doc.createElementNS(el.namespaceURI, el.localName));
+    const style = frame.contentWindow!.getComputedStyle(probe);
+    values = allStyleProps.map((p) => style.getPropertyValue(p));
+    probe.remove();
+    byTag.set(tag, values);
+  }
+  return values;
+}
+
+function setStyleProps(node: HTMLElement) {
+  const all = allStyleProps;
+  let list = all;
+  if (refillWorks && unstyled) {
+    const need = all.map((p) => p === 'font-size'); // html-to-image rewrites font-size, so it is always copied
+    let pseudo = false;
+    for (const el of [node, ...Array.from(node.querySelectorAll('*'))]) {
+      // A ::before or ::after is copied with the same list but has other defaults: keep the full list.
+      pseudo = ['::before', '::after'].some((p) => !['', 'none'].includes(getComputedStyle(el, p).getPropertyValue('content')));
+      if (pseudo) break;
+      const own = getComputedStyle(el);
+      const plain = unstyledValues(el);
+      for (let i = 0; i < all.length; i++) if (!need[i] && own.getPropertyValue(all[i]) !== plain[i]) need[i] = true;
+    }
+    if (!pseudo) list = all.filter((_, i) => need[i]);
+  }
+  styleProps.splice(0, Infinity, ...list);
+}
+
+async function toPng(node: HTMLElement, options: CaptureOptions) {
+  setStyleProps(node);
+  return (await toCanvas(node, { ...options, includeStyleProperties: styleProps })).toDataURL();
+}
+
+async function toJpeg(node: HTMLElement, options: CaptureOptions) {
+  setStyleProps(node);
+  return (await toCanvas(node, { ...options, includeStyleProperties: styleProps })).toDataURL('image/jpeg', options.quality || 1);
+}
+
+interface FontRule {
+  css: string;
+  face: string;
+}
+
+// Family, style, weight, stretch and unicode range: what tells one @font-face from another.
+function faceKey(f: FontFace | CSSStyleDeclaration): string {
+  const get = (name: string, prop: 'family' | 'style' | 'weight' | 'stretch' | 'unicodeRange') => (f instanceof FontFace ? f[prop] : f.getPropertyValue(name));
+  const norm = (v: string, fallback: string) => (v || fallback).replace(/["'\s]/g, '').toLowerCase();
+  return [
+    norm(get('font-family', 'family'), ''),
+    norm(get('font-style', 'style'), 'normal'),
+    norm(get('font-weight', 'weight'), '400').replace('normal', '400').replace('bold', '700'),
+    norm(get('font-stretch', 'stretch'), 'normal').replace('100%', 'normal'),
+    norm(get('unicode-range', 'unicodeRange'), 'u+0-10ffff'),
+  ].join('|');
+}
+
+// The embedded @font-face rules of the families one slide uses. The CSS is repeated inside every
+// slide's image, so it carries only what the browser draws with: the faces it has loaded (the slide
+// is laid out by now, so every face it needs is among them), and of a face's files the WOFF2 one
+// when that is listed first, which is the one a browser that reads WOFF2 takes.
+async function slideFontCSS(node: HTMLElement, cache: Map<string, FontRule[]>): Promise<string> {
+  const families = new Set<string>();
+  for (const el of [node, ...Array.from(node.querySelectorAll<HTMLElement>('*'))]) {
+    if (!(el instanceof HTMLElement)) continue;
+    for (const f of (el.style.fontFamily || getComputedStyle(el).fontFamily).split(',')) families.add(f.trim().replace(/["']/g, ''));
+  }
+  const key = [...families].sort().join('|');
+  let rules = cache.get(key);
+  if (!rules) {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(await getFontEmbedCSS(node));
+    rules = Array.from(sheet.cssRules).map((rule) => {
+      const style = (rule as CSSFontFaceRule).style;
+      const src = style.getPropertyValue('src');
+      const woff2 = /^url\("[^"]*"\)\s*format\("woff2"\)(?=\s*,)/.exec(src);
+      return { css: woff2 ? rule.cssText.replace(src, () => woff2[0]) : rule.cssText, face: faceKey(style) };
+    });
+    cache.set(key, rules);
+  }
+  const known = new Set<string>();
+  const loaded = new Set<string>();
+  document.fonts.forEach((f) => {
+    known.add(faceKey(f));
+    if (f.status !== 'unloaded') loaded.add(faceKey(f));
+  });
+  return rules
+    .filter((r) => !known.has(r.face) || loaded.has(r.face))
+    .map((r) => r.css)
+    .join('\n');
+}
+
+// Slides are mounted and captured one at a time, so memory stays flat and Cancel takes effect
+// before the next slide. Exported for scripts/browser-smoke.mjs, which checks the font CSS handed
+// to `capture`.
+export async function renderSlides<T>(deck: Deck, indices: number[], capture: (node: HTMLElement, fontEmbedCSS: string) => Promise<T>): Promise<T[]> {
+  const { signal, onProgress } = job;
+  const cancelled = () => new DOMException('Export cancelled', 'AbortError');
   const host = document.createElement('div');
   host.setAttribute('aria-hidden', 'true');
   host.style.cssText = 'position:fixed;left:-20000px;top:0;pointer-events:none;';
   document.body.appendChild(host);
-  const root = createRoot(host);
+  const root = createRoot(host.appendChild(document.createElement('div')));
   try {
-    flushSync(() =>
-      root.render(
-        <div>
-          {indices.map((i) => (
-            <div key={i} data-export={i} style={{ width: deck.size.w, height: deck.size.h }}>
-              <SlideView deck={deck} slide={deck.slides[i]} mode="export" scale={1} index={i} />
-            </div>
-          ))}
-        </div>,
-      ),
-    );
-    await document.fonts.ready;
-    await Promise.all(Array.from(host.querySelectorAll('img')).map((img) => img.decode().catch(() => undefined)));
-    const nodes = Array.from(host.querySelectorAll<HTMLElement>('[data-export]'));
-    const fontEmbedCSS = nodes.length ? await getFontEmbedCSS(nodes[0]) : '';
+    await openUnstyled(host);
+    const fontRules = new Map<string, FontRule[]>();
     const out: T[] = [];
-    for (const n of nodes) out.push(await capture(n, fontEmbedCSS));
+    for (const i of indices) {
+      if (signal?.aborted) throw cancelled();
+      flushSync(() =>
+        root.render(
+          <div key={i} data-export={i} style={{ width: deck.size.w, height: deck.size.h }}>
+            <SlideView deck={deck} slide={deck.slides[i]} mode="export" scale={1} index={i} />
+          </div>,
+        ),
+      );
+      void host.offsetHeight; // lays the slide out, which starts loading the fonts it is drawn with
+      await document.fonts.ready;
+      await Promise.all(Array.from(host.querySelectorAll('img')).map((img) => img.decode().catch(() => undefined)));
+      const node = host.querySelector<HTMLElement>('[data-export]')!;
+      out.push(await capture(node, await slideFontCSS(node, fontRules)));
+      onProgress?.(out.length, indices.length);
+    }
+    if (signal?.aborted) throw cancelled();
     return out;
   } finally {
     root.unmount();
     host.remove();
+    unstyled = null;
   }
 }
 
+/** Options for one slide capture. An image that can't be read is left blank, as the editor shows it, instead of failing the export. */
+function capture(deck: Deck, fontEmbedCSS: string) {
+  return { width: deck.size.w, height: deck.size.h, pixelRatio: 1, fontEmbedCSS, onImageErrorHandler: () => undefined };
+}
+
 export async function exportPng(deck: Deck, index: number) {
-  const [url] = await renderSlides(deck, [index], (n, css) => toPng(n, { width: deck.size.w, height: deck.size.h, pixelRatio: 1, fontEmbedCSS: css }));
+  const [url] = await renderSlides(deck, [index], (n, css) => toPng(n, { ...capture(deck, css) }));
   const blob = await (await fetch(url)).blob();
   downloadBlob(blob, `${safeFilename(deck.title)} - slide ${index + 1}.png`);
 }
 
 export async function exportAllPngs(deck: Deck) {
   const indices = deck.slides.map((_, i) => i);
-  const urls = await renderSlides(deck, indices, (n, css) => toPng(n, { width: deck.size.w, height: deck.size.h, pixelRatio: 1, fontEmbedCSS: css }));
+  const urls = await renderSlides(deck, indices, (n, css) => toPng(n, { ...capture(deck, css) }));
   const zip = new JSZip();
   urls.forEach((u, i) => zip.file(`slide-${String(i + 1).padStart(2, '0')}.png`, u.split(',')[1], { base64: true }));
   downloadBlob(await zip.generateAsync({ type: 'blob' }), `${safeFilename(deck.title)} slides.zip`);
@@ -476,7 +647,7 @@ export async function exportPdf(deck: Deck) {
   const { jsPDF } = await import('jspdf');
   const indices = deck.slides.map((_, i) => i).filter((i) => !deck.slides[i].hidden);
   const list = indices.length ? indices : deck.slides.map((_, i) => i);
-  const urls = await renderSlides(deck, list, (n, css) => toJpeg(n, { width: deck.size.w, height: deck.size.h, pixelRatio: 1, quality: 0.92, fontEmbedCSS: css, backgroundColor: '#ffffff' }));
+  const urls = await renderSlides(deck, list, (n, css) => toJpeg(n, { ...capture(deck, css), quality: 0.92, backgroundColor: '#ffffff' }));
   const { inW, inH } = slideInches(deck.size);
   const pw = inW * 72;
   const ph = inH * 72;

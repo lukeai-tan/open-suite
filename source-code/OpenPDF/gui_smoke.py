@@ -381,6 +381,8 @@ def exercise_app(app):
                for a in app.pdf.doc[0].annots()), 'Stamp was not placed'
 
     # Comment list enumerates every annotation and deletes the selected one.
+    for n in (1, 2, 3):  # sticky notes are what a save renumbers (issue #74)
+        app.pdf.note(0, fitz.Point(420, 600 + 30 * n), f'smoke note {n}')
     total = len(app.pdf.annotations())
     assert total >= 4, 'Expected markup, shape, callout and stamp annotations'
     app.comment_list()
@@ -389,12 +391,68 @@ def exercise_app(app):
     tree = next(w for w in descendants(list_win) if w.winfo_class() == 'Treeview')
     rows = tree.get_children()
     assert len(rows) == total, 'Comment list did not show every annotation'
+    # Save preserves the working document; reopening the compacted export
+    # renumbers objects. The held list must delete its selected row, not a neighbour (issue #74).
+    def identity(item):
+        return item['kind'], item['text'], tuple(round(v, 2) for v in item['rect'])
+    held = app.pdf.annotations()
+    with tempfile.TemporaryDirectory() as folder, \
+            patch.object(app, 'output', return_value=str(Path(folder) / 'list-open.pdf')):
+        working = app.pdf.doc
+        app.save()
+        assert app.pdf.doc is working, 'Save replaced the working document'
+        app.pdf.restore((Path(folder) / 'list-open.pdf').read_bytes())
+        app.refresh()
+    app.update()
+    moved = [n for n, (old, new) in enumerate(zip(held, app.pdf.annotations())) if old['xref'] != new['xref']]
+    assert moved, 'Reopening the compacted export should renumber the held comments'
+    pick = moved[-1]
+    chosen = identity(held[pick])
+    delete_button = next(w for w in descendants(list_win)
+                         if w.winfo_class() == 'TButton' and w.cget('text') == 'Delete')
+    tree.selection_set(rows[pick])
+    tree.focus(rows[pick])
+    delete_button.invoke()
+    app.update()
+    left = [identity(item) for item in app.pdf.annotations()]
+    assert len(left) == total - 1, 'Comment list delete did not remove an annotation'
+    assert chosen not in left, 'Comment list deleted a different annotation after Save as'
+    app.undo()
+    assert chosen in [identity(item) for item in app.pdf.annotations()], 'Undo did not bring the comment back'
+    app.redo()
+    assert len(app.pdf.annotations()) == total - 1, 'Redo did not delete the comment again'
+    # A row whose comment was removed elsewhere says so and adds no undo step.
+    rows = tree.get_children()
     tree.selection_set(rows[0])
     tree.focus(rows[0])
-    next(w for w in descendants(list_win)
-         if w.winfo_class() == 'TButton' and w.cget('text') == 'Delete').invoke()
+    kept = app.pdf.bytes()
+    page = app.pdf.doc[app.pdf.annotations()[0]['page']]
+    page.delete_annot(page.first_annot)
+    steps = len(app.history)
+    import sys
+    from tkinter import messagebox
+    with patch.object(sys, 'argv', ['app.py']), patch.object(messagebox, 'showerror') as shown:
+        delete_button.invoke()
     app.update()
-    assert len(app.pdf.annotations()) == total - 1, 'Comment list delete did not remove an annotation'
+    assert shown.called and 'no longer in the document' in app.status.get(), 'Stale comment row was not reported'
+    assert len(app.history) == steps, 'Stale comment row added an undo step'
+    assert len(app.pdf.annotations()) == total - 2, 'Stale comment row removed another annotation'
+    assert len(tree.get_children()) == total - 2, 'Comment list did not reload after a stale row'
+    # A page added in front moves every page number; the held row still deletes its own comment.
+    rows = tree.get_children()
+    tree.selection_set(rows[-1])
+    tree.focus(rows[-1])
+    chosen = identity(app.pdf.annotations()[-1])
+    app.pdf.doc.new_page(0)
+    delete_button.invoke()
+    app.update()
+    left = [identity(item) for item in app.pdf.annotations()]
+    assert len(left) == total - 3 and chosen not in left, 'Comment list lost a comment whose page number changed'
+    assert app.status.get() == 'Annotation deleted.' and len(app.history) == steps + 1, \
+        'Deleting a comment whose page number changed was not reported as done'
+    app.history.pop()
+    app.pdf.restore(kept)
+    app.refresh()
     for child in app.winfo_children():
         if isinstance(child, tk.Toplevel):
             child.destroy()
@@ -481,6 +539,7 @@ def exercise_app(app):
     # PDF Optimizer: downsample a high-resolution image and confirm the file shrinks.
     import io
     import os as _os
+    import time as _time
     from PIL import Image as _Image
     for child in app.winfo_children():
         if isinstance(child, tk.Toplevel):
@@ -501,7 +560,15 @@ def exercise_app(app):
     dialog = next(w for w in app.winfo_children() if isinstance(w, tk.Toplevel))
     next(w for w in descendants(dialog)
          if w.winfo_class() == 'TButton' and w.cget('text') == 'Estimate size').invoke()
-    app.update()
+    def settle():  # Estimate and Export finish in a worker process
+        deadline = _time.monotonic() + 120
+        while app.busy and _time.monotonic() < deadline:
+            app.update()
+            _time.sleep(0.01)
+        assert not app.busy, 'Optimize did not finish'
+        app.update()
+    assert app.busy, 'Estimate ran on the window thread'
+    settle()
     projected = next(w for w in descendants(dialog) if w.winfo_class() == 'TLabel' and str(w.cget('textvariable')))
     assert 'Projected' in app.getvar(projected.cget('textvariable')), 'Estimate did not report a projection'
     with tempfile.TemporaryDirectory() as folder:
@@ -511,7 +578,7 @@ def exercise_app(app):
         try:
             next(w for w in descendants(dialog)
                  if w.winfo_class() == 'TButton' and w.cget('text') == 'Export').invoke()
-            app.update()
+            settle()
         finally:
             app.output = original_output
         assert _os.path.getsize(out) < before, 'Optimized file was not smaller than the original'
@@ -590,6 +657,57 @@ def exercise_app(app):
                 if isinstance(child, tk.Toplevel):
                     child.destroy()
     print('Version history: snapshot, list and restore passed.')
+
+    # Certificate signing: create a digital ID, sign, and verify end to end.
+    from tkinter import filedialog as _fd
+    from core import PDF
+    for child in app.winfo_children():
+        if isinstance(child, tk.Toplevel):
+            child.destroy()
+    app.dirty = False
+    app.new()
+    app.pdf.doc[0].insert_text((60, 100), 'Agreement', fontsize=14)
+    app.refresh()
+    app.update()
+    with tempfile.TemporaryDirectory() as folder:
+        id_path = str(Path(folder) / 'id.p12')
+        signed = str(Path(folder) / 'signed.pdf')
+        with patch.object(_fd, 'asksaveasfilename', return_value=id_path):
+            app.create_digital_id()
+            app.update()
+            dlg = next(w for w in app.winfo_children() if isinstance(w, tk.Toplevel))
+            id_entries = [w for w in descendants(dlg) if w.winfo_class() == 'TEntry']
+            id_entries[0].insert(0, 'Grace Hopper')  # name
+            id_entries[2].insert(0, 'idpw')           # password (entries[1] is organisation)
+            next(w for w in descendants(dlg) if w.winfo_class() == 'TButton' and w.cget('text') == 'Create').invoke()
+            app.update()
+        assert _os.path.exists(id_path), 'Digital ID was not created'
+        original_output = app.output
+        with patch.object(_fd, 'askopenfilename', return_value=id_path):
+            app.output = lambda ext: signed
+            try:
+                app.sign_document()
+                app.update()
+                dlg = next(w for w in app.winfo_children() if isinstance(w, tk.Toplevel))
+                [w for w in descendants(dlg) if w.winfo_class() == 'TEntry'][0].insert(0, 'idpw')  # ID password
+                next(w for w in descendants(dlg) if w.winfo_class() == 'TButton' and w.cget('text') == 'Sign').invoke()
+                app.update()
+            finally:
+                app.output = original_output
+        assert _os.path.exists(signed), 'Signed PDF was not written'
+        results = PDF.verify_signatures(open(signed, 'rb').read())
+        assert results and results[0]['signer'] == 'Grace Hopper' and results[0]['intact'] and results[0]['valid'], \
+            'Signed PDF did not verify'
+        app.path = signed
+        app.verify_document()
+        app.update()
+        vdlg = next(w for w in app.winfo_children() if isinstance(w, tk.Toplevel))
+        shown = ' '.join(w.cget('text') for w in descendants(vdlg) if w.winfo_class() == 'TLabel')
+        assert 'Grace Hopper' in shown and 'unchanged since signing' in shown, 'Verify dialog did not report the signature'
+        for child in app.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                child.destroy()
+    print('Certificate signing: create ID, sign and verify passed.')
 
     from gui_performance import exercise_performance
     exercise_performance(app)
