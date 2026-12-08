@@ -356,7 +356,9 @@ class PDF:
                 os.unlink(tmp)
 
     def current_size(self):
-        data = self.doc.tobytes(garbage=4, deflate=True)
+        # no_new_id: a plain save writes a new random trailer /ID, whose encoded
+        # length varies, so an unchanged document measured a few bytes differently.
+        data = self.doc.tobytes(garbage=4, deflate=True, no_new_id=True)
         self._base = self._file = None  # garbage collection renumbered the open document
         return len(data)
 
@@ -394,7 +396,7 @@ class PDF:
 
     def optimized_bytes(self, **options):
         # Work on a copy so the open document is never mutated by optimization.
-        return self.optimize_data(self.doc.tobytes(), **options)[0]
+        return self.optimize_data(self.doc.tobytes(no_new_id=True), **options)[0]
 
     def optimize(self, path, **options):
         data = self.optimized_bytes(**options)
