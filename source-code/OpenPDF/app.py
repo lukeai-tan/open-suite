@@ -89,6 +89,7 @@ class App(tk.Tk):
         self.search_matches = []
         self.search_position = 0
         self.search_window = None
+        self.reset_find_query = None
         self.search_job = SlicedSearch(lambda tick: self.after(1, tick))
         self.search_target = 0
         self.search_report = None
@@ -161,6 +162,8 @@ class App(tk.Tk):
         self.history, self.redo_history, self.index, self.dirty = [], [], 0, False
         self.signed_edit_warned = False
         self.search_query = ''
+        if getattr(self, 'reset_find_query', None):
+            self.reset_find_query()
         self.refresh()
         self.status.set(f'Opened {Path(path).name}. Drag to select text; switch to Select area for placement/cropping.')
 
@@ -197,6 +200,8 @@ class App(tk.Tk):
         self.path, self.history, self.redo_history, self.index, self.dirty = None, [], [], 0, True
         self.signed_edit_warned = False
         self.search_query = ''
+        if getattr(self, 'reset_find_query', None):
+            self.reset_find_query()
         self.refresh()
 
     def output(self, ext):
@@ -1221,12 +1226,13 @@ class App(tk.Tk):
         frame.pack(fill='both', expand=True)
         for result in results:
             unmodified = result['intact']
-            mark = '✓' if unmodified else '✗'
+            verified = unmodified and result['valid']
+            mark = '✓' if verified else '✗'
             line = (f"{mark}  {result['field']} — signed by {result['signer']}\n"
                     f"     {'Document unchanged since signing' if unmodified else 'Modified after signing'};"
                     f" signature {'cryptographically valid' if result['valid'] else 'invalid'}")
             ttk.Label(frame, text=line, justify='left',
-                      foreground='#15803d' if unmodified else '#b91c1c').pack(anchor='w', pady=4)
+                      foreground='#15803d' if verified else '#b91c1c').pack(anchor='w', pady=4)
         ttk.Label(frame, text='Self-signed IDs are valid but not chained to a trusted authority.',
                   style='Muted.TLabel').pack(anchor='w', pady=(8, 0))
         ttk.Button(frame, text='Close', command=window.destroy).pack(anchor='e', pady=(12, 0))
@@ -1725,12 +1731,19 @@ class App(tk.Tk):
             if pending[0]:
                 self.after_cancel(pending[0])
             pending[0] = self.after(200, perform)
+        def reset_query():
+            # A queued debounce belongs to the old document, not the next file.
+            query.set('')
+            if pending[0]:
+                self.after_cancel(pending[0])
+                pending[0] = None
+        self.reset_find_query = reset_query
         def close():
             if pending[0]:
                 self.after_cancel(pending[0])
             self.search_job.cancel()
             self.search_query, self.search_matches, self.search_position = '', [], 0
-            self.search_window = self.search_report = None
+            self.search_window = self.search_report = self.reset_find_query = None
             window.destroy()
             self.render()
         query.trace_add('write', changed)

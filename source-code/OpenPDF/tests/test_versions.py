@@ -2,8 +2,6 @@ import errno
 import json
 import os
 import tempfile
-import errno
-import json
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -80,8 +78,8 @@ class VersionHistoryTests(unittest.TestCase):
             for error_number in (errno.EACCES, errno.EIO):
                 with self.subTest(operation=operation, errno=error_number):
                     path = str(Path(self.tmp.name) / f'{operation}-{error_number}.pdf')
-                    a = versions.save_version(path, data, 'A')
-                    b = versions.save_version(path, data, 'B')
+                    a = versions.save_version(path, make_pdf(text='A'), 'A')
+                    b = versions.save_version(path, make_pdf(text='B'), 'B')
                     folder = versions._doc_dir(path)
                     before = {p.name: p.read_bytes() for p in folder.iterdir()}
                     real_read = Path.read_bytes
@@ -132,10 +130,37 @@ class VersionHistoryTests(unittest.TestCase):
         return write
 
     def test_full_disk_while_writing_index_keeps_old_index(self):
-        versions.save_version(self.doc_path, make_pdf(), 'A')
-        versions.save_version(self.doc_path, make_pdf(), 'B')
+        versions.save_version(self.doc_path, make_pdf(text='A'), 'A')
+        versions.save_version(self.doc_path, make_pdf(text='B'), 'B')
         folder = versions._doc_dir(self.doc_path)
         before = (folder / 'index.json').read_bytes()
+        real_write_atomic = versions._write_atomic
+        real_fdopen = os.fdopen
+        writing_index = [False]
+
+        def atomic(target, data):
+            writing_index[0] = target.name == 'index.json'
+            try:
+                return real_write_atomic(target, data)
+            finally:
+                writing_index[0] = False
+
+        def fdopen(fd, *args, **kwargs):
+            handle = real_fdopen(fd, *args, **kwargs)
+            if writing_index[0]:
+                handle.write = self._disk_full_after(handle.write)
+            return handle
+        with mock.patch.object(versions.os, 'fdopen', fdopen), mock.patch.object(versions, '_write_atomic', atomic):
+            with self.assertRaises(OSError):
+                versions.save_version(self.doc_path, make_pdf(text='C'), 'C')
+        self.assertEqual((folder / 'index.json').read_bytes(), before)
+        self.assertEqual([r['label'] for r in versions.list_versions(self.doc_path)], ['B', 'A'])
+        self.assertEqual(len(list(folder.glob('*.pdf'))), 2)  # C's snapshot removed
+        self.assertEqual(list(folder.glob('.*.tmp')), [])
+
+    def test_full_disk_while_writing_snapshot_leaves_no_partial_file(self):
+        versions.save_version(self.doc_path, make_pdf(text='A'), 'A')
+        folder = versions._doc_dir(self.doc_path)
         real_fdopen = os.fdopen
 
         def fdopen(fd, *args, **kwargs):
@@ -144,29 +169,14 @@ class VersionHistoryTests(unittest.TestCase):
             return handle
         with mock.patch.object(versions.os, 'fdopen', fdopen):
             with self.assertRaises(OSError):
-                versions.save_version(self.doc_path, make_pdf(), 'C')
-        self.assertEqual((folder / 'index.json').read_bytes(), before)
-        self.assertEqual([r['label'] for r in versions.list_versions(self.doc_path)], ['B', 'A'])
-        self.assertEqual(len(list(folder.glob('*.pdf'))), 2)  # C's snapshot removed
-        self.assertEqual(list(folder.glob('.*.tmp')), [])
-
-    def test_full_disk_while_writing_snapshot_leaves_no_partial_file(self):
-        versions.save_version(self.doc_path, make_pdf(), 'A')
-        folder = versions._doc_dir(self.doc_path)
-        real = Path.write_bytes
-
-        def write_bytes(path, data):
-            real(path, data[:len(data) // 2])
-            raise OSError(errno.ENOSPC, 'No space left on device')
-        with mock.patch.object(Path, 'write_bytes', write_bytes):
-            with self.assertRaises(OSError):
-                versions.save_version(self.doc_path, make_pdf(), 'B')
+                versions.save_version(self.doc_path, make_pdf(text='B'), 'B')
         self.assertEqual(len(list(folder.glob('*.pdf'))), 1)
+        self.assertEqual(list(folder.glob('.*.tmp')), [])
         self.assertEqual([r['label'] for r in versions.list_versions(self.doc_path)], ['A'])
 
     def test_cut_short_index_is_rebuilt_and_kept_aside(self):
         for label in ('A', 'B', 'C'):
-            versions.save_version(self.doc_path, make_pdf(), label)
+            versions.save_version(self.doc_path, make_pdf(text=label), label)
         folder = versions._doc_dir(self.doc_path)
         index = folder / 'index.json'
         text = index.read_bytes()
@@ -175,7 +185,7 @@ class VersionHistoryTests(unittest.TestCase):
         listed = versions.list_versions(self.doc_path)
         self.assertEqual(len(listed), 3)
         self.assertEqual(sorted(r['label'] for r in listed), ['', 'A', 'B'])  # C's record was lost, its file is not
-        versions.save_version(self.doc_path, make_pdf(), 'D')
+        versions.save_version(self.doc_path, make_pdf(text='D'), 'D')
         self.assertEqual([r['label'] for r in versions.list_versions(self.doc_path)][0], 'D')
         self.assertEqual(len(versions.list_versions(self.doc_path)), 4)
         aside = list(folder.glob('index.json.unreadable-*'))
@@ -184,19 +194,40 @@ class VersionHistoryTests(unittest.TestCase):
         self.assertEqual(len(json.loads(index.read_text(encoding='utf-8'))), 4)
 
     def test_index_that_is_not_a_list_is_not_replaced_by_one_entry(self):
-        versions.save_version(self.doc_path, make_pdf(), 'A')
+        versions.save_version(self.doc_path, make_pdf(text='A'), 'A')
         folder = versions._doc_dir(self.doc_path)
         (folder / 'index.json').write_bytes(b'\xff{"oops"')  # unreadable bytes, too
-        versions.save_version(self.doc_path, make_pdf(), 'B')
+        versions.save_version(self.doc_path, make_pdf(text='B'), 'B')
         self.assertEqual(len(versions.list_versions(self.doc_path)), 2)
 
     def test_delete_after_rebuild_keeps_the_rest(self):
-        a = versions.save_version(self.doc_path, make_pdf(), 'A')
-        b = versions.save_version(self.doc_path, make_pdf(), 'B')
+        a = versions.save_version(self.doc_path, make_pdf(text='A'), 'A')
+        b = versions.save_version(self.doc_path, make_pdf(text='B'), 'B')
         folder = versions._doc_dir(self.doc_path)
         (folder / 'index.json').write_text('[', encoding='utf-8')
         versions.delete_version(self.doc_path, a['id'])
         self.assertEqual([r['id'] for r in versions.list_versions(self.doc_path)], [b['id']])
+
+    def test_rebuild_preserves_metadata_for_shared_snapshot_records(self):
+        data = make_pdf(text='A')
+        versions.save_version(self.doc_path, data, 'A')
+        versions.save_version(self.doc_path, make_pdf(text='B'), 'B')
+        shared = versions.save_version(self.doc_path, data, 'A again')
+        versions.save_version(self.doc_path, make_pdf(text='C'), 'C')
+        folder = versions._doc_dir(self.doc_path)
+        index = folder / 'index.json'
+        before = json.loads(index.read_text(encoding='utf-8'))
+        self.assertEqual(len(before), 4)
+        self.assertNotEqual(shared['id'], shared['file'])
+        raw = index.read_bytes()
+        damaged = raw[:raw.index(b'"C"')]
+        index.write_bytes(damaged)
+        listed = {r['id']: r for r in versions.list_versions(self.doc_path)}
+        self.assertEqual(len(listed), 4)
+        for record in before[:-1]:
+            self.assertEqual(listed[record['id']], record)
+        self.assertEqual(versions.read_version(self.doc_path, shared['id']), data)
+        self.assertEqual(next(folder.glob('index.json.unreadable-*')).read_bytes(), damaged)
 
 
 class ProtectedDocumentVersionTests(unittest.TestCase):

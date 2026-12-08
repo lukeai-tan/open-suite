@@ -104,16 +104,18 @@ def _rebuild_index(doc_dir):
         known.update(_salvage(damaged))
     index = []
     for pdf in doc_dir.glob('*.pdf'):
-        record = known.get(pdf.stem)
-        if record is None:
-            try:
-                with fitz.open(pdf) as doc:
-                    pages = len(doc)
-            except Exception:
-                pages = 0
-            stat = pdf.stat()
-            record = {'id': pdf.stem, 'created': stat.st_mtime, 'label': '',
-                      'source': '', 'pages': pages, 'bytes': stat.st_size}
+        shared = [r for r in known.values() if _record_file(doc_dir, r) == pdf]
+        if shared:
+            index.extend(shared)
+            continue
+        try:
+            with fitz.open(pdf) as doc:
+                pages = len(doc)
+        except Exception:
+            pages = 0
+        stat = pdf.stat()
+        record = {'id': pdf.stem, 'created': stat.st_mtime, 'label': '',
+                  'source': '', 'pages': pages, 'bytes': stat.st_size}
         index.append(record)
     index.sort(key=lambda r: r.get('created', 0))
     if not file.exists():

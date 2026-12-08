@@ -98,7 +98,7 @@ class RemovalRectTests(unittest.TestCase):
 
     def test_a_gap_or_a_new_row_starts_another_rect(self):
         rects = removal_rects([self.char(10, 16), self.char(40, 46), self.char(10, 16, baseline=120)])
-        self.assertEqual([(round(r.x0), round(r.y1)) for r in rects], [(10, 102), (40, 102), (10, 122)])
+        self.assertEqual([(round(r.x0), round(r.y1)) for r in rects], [(10, 96), (40, 96), (10, 116)])
 
     def test_rects_stay_inside_the_glyph_bounds(self):
         (rect,) = removal_rects([self.char(10, 16)])
@@ -158,7 +158,6 @@ class ReplaceRefusalTests(unittest.TestCase):
 
 
 class CloseLineTests(unittest.TestCase):
-    @unittest.expectedFailure  # replacing a word also deletes the letters above it when the glyph boxes overlap
     def test_replacing_a_word_keeps_the_closely_spaced_line_above(self):
         pdf = PDF()
         self.addCleanup(pdf.close)

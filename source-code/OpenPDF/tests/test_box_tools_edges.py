@@ -125,7 +125,6 @@ class EditRefusalTests(Page):
 
 
 class CloseLineTests(Page):
-    @unittest.expectedFailure  # editing a line also deletes the line above it when their glyph boxes overlap
     def test_editing_a_line_keeps_the_closely_spaced_line_above(self):
         self.page.insert_text((50, 100), 'Total due today', fontsize=12)
         self.page.insert_text((50, 114), 'second line here', fontsize=12, color=(1, 0, 0))

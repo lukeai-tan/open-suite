@@ -215,10 +215,12 @@ export function startAutosave() {
     if (document.visibilityState === 'hidden') leaving();
   };
   document.addEventListener('visibilitychange', hidden);
+  window.addEventListener('beforeunload', leaving);
   window.addEventListener('pagehide', leaving);
   return () => {
     unsubscribe();
     document.removeEventListener('visibilitychange', hidden);
+    window.removeEventListener('beforeunload', leaving);
     window.removeEventListener('pagehide', leaving);
   };
 }

@@ -416,9 +416,25 @@ class HistoryTests(unittest.TestCase):
             session.undo()
         self.assertEqual(pdf.doc[0].get_text().split(), [])
 
+    def test_windows_source_has_no_file_lock_during_save(self):
+        path = self.saved_once()
+        with mock.patch('core.sys.platform', 'win32'):
+            pdf = PDF(path)
+        self.addCleanup(pdf.close)
+        self.assertFalse(pdf.doc.name)  # MuPDF holds a memory stream, not the source file.
+        session = Session(pdf)
+        session.change(lambda: pdf.insert_text(0, (60, 200, 400, 245), 'WINDOWS EDIT'))
+        working = pdf.doc
+        pdf.save(path)
+        self.assertIs(pdf.doc, working)
+        with fitz.open(path) as saved:
+            self.assertIn('WINDOWS EDIT', saved[0].get_text())
+        session.undo()
+        self.assertNotIn('WINDOWS EDIT', pdf.doc[0].get_text())
+
     def restore_version(self, pdf, session, path, version_id):
         """App._restore_version itself, on the session's history."""
-        app = types.SimpleNamespace(path=path, pdf=pdf, history=session.history,
+        app = types.SimpleNamespace(path=path, pdf=pdf, password='', history=session.history,
                                     redo_history=session.redo_history, dirty=False,
                                     refresh=lambda: None, status=mock.Mock())
         from app import App

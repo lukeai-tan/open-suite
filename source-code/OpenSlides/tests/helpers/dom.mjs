@@ -91,6 +91,9 @@ class Element extends Node {
     }
     return out;
   }
+  getElementsByTagName(name) {
+    return this.descendants().filter((e) => name === '*' || e.tagName === name);
+  }
   getElementsByTagNameNS(ns, local) {
     if (ns !== '*') throw new Error('test DOM: only the "*" namespace is supported');
     return this.descendants().filter((e) => e.localName === local);

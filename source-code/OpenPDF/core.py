@@ -299,6 +299,20 @@ class PDF:
         if self.doc.needs_pass and not self.doc.authenticate(password):
             self.doc.close()
             raise ValueError('Incorrect password.')
+        source_pdf = bool(path and self.doc.is_pdf)
+        source_data = None
+        if source_pdf and sys.platform == 'win32':
+            # MuPDF's file handle prevents os.replace on Windows. Keep the original
+            # bytes as the undo base, while the working document owns no file lock.
+            try:
+                data = Path(path).read_bytes()
+                replacement = self.unlocked(data, password)
+                source_data = data
+            except BaseException:
+                self.doc.close()
+                raise
+            self.doc.close()
+            self.doc = replacement
         if path and not self.doc.is_pdf:
             data = self.doc.convert_to_pdf()
             self.doc.close()
@@ -306,7 +320,9 @@ class PDF:
         # Undo bookkeeping, see snapshot(). A plain PDF file is its own base,
         # read on the first edit; anything else gets one when it is first copied.
         self._base, self._tail, self._xrefs, self._changed, self._file = None, b'', 0, False, None
-        if path and self.doc.name:
+        if source_data is not None:
+            self._base, self._xrefs = source_data, self.doc.xref_length()
+        elif source_pdf:
             self._file = (path, self._signature(path))
 
     @staticmethod
@@ -754,6 +770,7 @@ class PDF:
     def sign(self, output_path, pkcs12_path, password, field_name='Signature1', reason='', location=''):
         from pyhanko.sign import signers
         from pyhanko.sign.signers import SimpleSigner
+        from pyhanko.sign.fields import SigFieldSpec
         from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
         try:
             signer = SimpleSigner.load_pkcs12(pkcs12_path, passphrase=password.encode())
@@ -763,8 +780,16 @@ class PDF:
             raise ValueError('Could not open the digital ID. Check the file and password.')
         meta = signers.PdfSignatureMetadata(field_name=field_name or 'Signature1',
                                             reason=reason or None, location=location or None)
-        writer = IncrementalPdfFileWriter(io.BytesIO(self.doc.tobytes()))
-        signed = signers.sign_pdf(writer, meta, signer=signer, existing_fields_only=False)
+        if not len(self.doc):
+            raise ValueError('Add a page before signing the document.')
+        # Collect on a copy: signing must not mutate the working document or its undo base.
+        writer = IncrementalPdfFileWriter(io.BytesIO(self._collected_bytes()))
+        page = self.doc[0].mediabox
+        box = (min(36, page.width / 10), min(36, page.height / 10),
+               min(300, page.width * .9), min(108, page.height * .9))
+        pdf_signer = signers.PdfSigner(meta, signer=signer,
+            new_field_spec=SigFieldSpec(meta.field_name, on_page=0, box=box))
+        signed = pdf_signer.sign_pdf(writer, existing_fields_only=False)
         self._atomic_write(output_path, signed.getvalue())
 
     @staticmethod

@@ -32,6 +32,8 @@ class FindWindowTests(unittest.TestCase):
         self.app.dirty = False
         if self.app.pdf:
             self.app.pdf.close()
+        for timer in self.app.tk.splitlist(self.app.tk.call('after', 'info')):
+            self.app.after_cancel(timer)
         self.app.destroy()
         self.folder.cleanup()
 
@@ -43,6 +45,19 @@ class FindWindowTests(unittest.TestCase):
                 return True
             time.sleep(.002)
         return False
+
+    def test_queued_query_does_not_start_in_replacement_document(self):
+        app = self.app
+        app.load(self.long)
+        app.search()
+        app.find_entry.insert('end', 'paragraph')
+        app.load(self.short)  # replace before the 200ms debounce executes
+        self.pump(lambda: False, seconds=.35)
+        self.assertEqual(app.find_entry.get(), '')
+        self.assertEqual(app.search_query, '')
+        self.assertFalse(app.search_job.running)
+        self.assertEqual(app.search_matches, [])
+        self.assertEqual(self.errors, [])
 
     def test_replacing_the_document_during_a_search_ends_the_searching_label(self):
         app = self.app

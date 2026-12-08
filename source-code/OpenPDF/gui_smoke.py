@@ -391,17 +391,21 @@ def exercise_app(app):
     tree = next(w for w in descendants(list_win) if w.winfo_class() == 'Treeview')
     rows = tree.get_children()
     assert len(rows) == total, 'Comment list did not show every annotation'
-    # Save as renumbers the open document; the open list must still delete its
-    # selected row, one whose object number moved, and not a neighbour (issue #74).
+    # Save preserves the working document; reopening the compacted export
+    # renumbers objects. The held list must delete its selected row, not a neighbour (issue #74).
     def identity(item):
         return item['kind'], item['text'], tuple(round(v, 2) for v in item['rect'])
     held = app.pdf.annotations()
     with tempfile.TemporaryDirectory() as folder, \
             patch.object(app, 'output', return_value=str(Path(folder) / 'list-open.pdf')):
+        working = app.pdf.doc
         app.save()
+        assert app.pdf.doc is working, 'Save replaced the working document'
+        app.pdf.restore((Path(folder) / 'list-open.pdf').read_bytes())
+        app.refresh()
     app.update()
     moved = [n for n, (old, new) in enumerate(zip(held, app.pdf.annotations())) if old['xref'] != new['xref']]
-    assert moved, 'Save as no longer renumbers; this check needs another way to go stale'
+    assert moved, 'Reopening the compacted export should renumber the held comments'
     pick = moved[-1]
     chosen = identity(held[pick])
     delete_button = next(w for w in descendants(list_win)

@@ -376,7 +376,7 @@ class RotatedPlacementTests(unittest.TestCase):
                 shown = fitz.Rect(item['rect']) * pdf.doc[0].rotation_matrix
                 self.assertTrue(fitz.Rect(self.AREA + (-1, -1, 1, 1)).contains(shown), (item['kind'], shown))
                 self.assertGreater(shown.width, 290, item['kind'])
-            self.assertTrue(pdf.delete_annotation(0, items[0]['xref']))
+            self.assertEqual(pdf.delete_annotation(items[0]), 0)
             self.assertEqual(len(pdf.annotations()), 1)
         finally:
             pdf.close()

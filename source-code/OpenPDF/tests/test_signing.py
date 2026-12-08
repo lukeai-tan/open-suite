@@ -43,8 +43,11 @@ class SigningTests(unittest.TestCase):
         # the signature is a real widget in the document
         signed_pdf = PDF(signed)
         try:
-            self.assertTrue(any(w.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE
-                                for w in (signed_pdf.doc[0].widgets() or [])))
+            widgets = [w for w in (signed_pdf.doc[0].widgets() or [])
+                       if w.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE]
+            self.assertEqual(len(widgets), 1)
+            self.assertGreater(widgets[0].rect.width, 0)
+            self.assertGreater(widgets[0].rect.height, 0)
         finally:
             signed_pdf.close()
 
@@ -61,6 +64,27 @@ class SigningTests(unittest.TestCase):
             self.assertTrue(signed_pdf.is_signed())
         finally:
             signed_pdf.close()
+
+    def test_signing_preserves_working_document_and_undo(self):
+        from test_history import Session
+        session = Session(self.pdf)
+        session.change(lambda: self.pdf.doc[0].insert_text((72, 150), 'Later edit'))
+        doc = self.pdf.doc
+        before = self.pdf.snapshot()
+        self.pdf.sign(self.root / 'signed.pdf', self.make_id(), 'idpw')
+        self.assertIs(self.pdf.doc, doc)
+        self.assertEqual(self.pdf.snapshot(), before)
+        session.undo()
+        self.assertNotIn('Later edit', self.pdf.doc[0].get_text())
+
+    def test_signing_empty_document_is_rejected(self):
+        pkcs12 = self.make_id()
+        empty = PDF()
+        try:
+            with self.assertRaisesRegex(ValueError, 'Add a page'):
+                empty.sign(self.root / 'empty.pdf', pkcs12, 'idpw')
+        finally:
+            empty.close()
 
     def test_wrong_password_is_rejected(self):
         pkcs12 = self.make_id()
