@@ -546,7 +546,14 @@ class PDF:
         # the other values still apply. Returns the number of fields set.
         import xml.etree.ElementTree as ET
         local = lambda tag: tag.rsplit('}', 1)[-1]
-        tree = ET.parse(str(path))  # local, user-selected file
+        try:
+            tree = ET.parse(str(path))  # local, user-selected file
+        except (ET.ParseError, ValueError, LookupError):  # not XML, cut off, or wrongly encoded
+            raise ValueError('This is not an XFDF file.') from None
+        # The root element decides: other XML can hold <field> elements too (a database dump, a web form),
+        # and an XFDF with no fields (an empty form's export) is still XFDF.
+        if local(tree.getroot().tag) != 'xfdf':
+            raise ValueError('This is not an XFDF file.')
         values = {}
         for element in tree.iter():
             if local(element.tag) == 'field' and element.get('name'):
