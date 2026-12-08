@@ -178,6 +178,12 @@ class PDF:
         stat = os.stat(path)
         return stat.st_ino, stat.st_size, stat.st_mtime_ns
 
+    @staticmethod
+    def locked(path, password=''):
+        # True when the file needs a password and the given one does not open it.
+        with fitz.open(path) as probe:
+            return bool(probe.needs_pass and not probe.authenticate(password))
+
     def close(self):
         self.doc.close()
 
@@ -404,13 +410,43 @@ class PDF:
         self._atomic_write(path, data)
         return len(data)
 
-    def merge(self, paths):
-        for path in paths:
-            source = PDF(path)
-            try:
+    def merge(self, paths, passwords=None):
+        # Open every source before adding a page, so one that cannot be opened
+        # leaves this document as it was.
+        passwords = passwords or {}
+        sources = []
+        try:
+            for path in paths:
+                sources.append(PDF(path, passwords.get(path, '')))
+            for source in sources:
                 self.doc.insert_pdf(source.doc)
-            finally:
+        finally:
+            for source in sources:
                 source.close()
+
+    @staticmethod
+    def compress_files(paths, targets, passwords=None):
+        # Batch compress. A file's encryption is written back as it is, so the
+        # copy opens with exactly the passwords that open the source (open
+        # password, permissions password, or none) and keeps its restrictions.
+        # A file that cannot be compressed is skipped and the rest still run.
+        passwords = passwords or {}
+        written, skipped = [], []
+        for path, target in zip(paths, targets):
+            try:
+                pdf = PDF(path, passwords.get(path, ''))
+                try:
+                    # Nothing may read doc.needs_pass between opening and this
+                    # write: it retries the empty password, which replaces the
+                    # key, and the copy's pages would be written unreadable.
+                    PDF._atomic_write(target, pdf.doc.tobytes(garbage=4, deflate=True,
+                                                              encryption=fitz.PDF_ENCRYPT_KEEP))
+                finally:
+                    pdf.close()
+                written.append(target)
+            except Exception:
+                skipped.append(path)
+        return written, skipped
 
     def select(self, spec):
         self.doc.select(page_numbers(spec, len(self.doc)))
