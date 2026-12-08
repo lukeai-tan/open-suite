@@ -1,28 +1,67 @@
 import { delMany, get, getMany, keys, set, setMany } from 'idb-keyval';
-import type { Deck } from '../model/types';
+import type { Asset, Deck } from '../model/types';
 import { uid } from '../model/factory';
 import { useEditor } from './editor';
 import { createSaveScheduler } from './saveScheduler';
+import { isSplitRecord, joinDeck, splitDeck, type DeckRecord } from './deckRecord';
 
 // Decks are stored in the browser's IndexedDB, so the app works fully offline
 // and nothing leaves the device unless the user exports a file.
+//
+// A deck's record (slides, theme, ...) is stored under `deck:<id>` and each of
+// its images under `asset:<id>:<assetId>`, so a save writes only the images
+// that changed (deckRecord.ts). Decks saved before that hold their images
+// inline in the record; they load as they are and are split on their next save.
 
 const deckKey = (id: string) => `deck:${id}`;
+const assetPrefix = (deckId: string) => `asset:${deckId}:`;
+const assetKey = (deckId: string, assetId: string) => `${assetPrefix(deckId)}${assetId}`;
+
+// Per deck id, the asset objects storage holds under their own keys, as last
+// written or loaded by this page. An asset absent here is written on the next save.
+const stored = new Map<string, Map<string, Asset>>();
 
 export async function saveDeck(deck: Deck): Promise<void> {
-  await set(deckKey(deck.id), deck);
+  const written = stored.get(deck.id) ?? new Map<string, Asset>();
+  const { record, put, removed } = splitDeck(deck, written);
+  // Images first, one per transaction: each put serialises only its own image,
+  // so no single main-thread task holds them all. The record that lists them goes last.
+  for (const [id, asset] of put) {
+    await set(assetKey(deck.id, id), asset);
+    written.set(id, asset);
+    stored.set(deck.id, written);
+  }
+  await set(deckKey(deck.id), record);
+  stored.set(deck.id, written);
+  if (removed.length) {
+    await delMany(removed.map((id) => assetKey(deck.id, id)));
+    for (const id of removed) written.delete(id);
+  }
+}
+
+async function readDeck(record: unknown): Promise<Deck | undefined> {
+  if (!isSplitRecord(record)) return record as Deck | undefined;
+  const r = record as DeckRecord<Deck>;
+  const assets = (await getMany(r.assetIds.map((a) => assetKey(r.id, a)))) as (Asset | undefined)[];
+  return joinDeck<Asset, Deck>(r, assets);
 }
 
 export async function loadDeck(id: string): Promise<Deck | undefined> {
-  return (await get(deckKey(id))) as Deck | undefined;
+  const record = await get(deckKey(id));
+  const deck = await readDeck(record);
+  // A split record's images are in storage as loaded; an inline one's are not yet.
+  if (deck && isSplitRecord(record)) stored.set(id, new Map(Object.entries(deck.assets)));
+  else stored.delete(id);
+  return deck;
 }
 
 export async function deleteDeck(id: string): Promise<void> {
   await scheduler.forget(id); // an unsaved or failed edit must not store the deck again
-  const versionKeys = (await keys()).filter(
-    (k) => typeof k === 'string' && (k.startsWith(versionPrefix(id)) || k.startsWith(versionDeckPrefix(id))),
+  const ownedKeys = (await keys()).filter(
+    (k) => typeof k === 'string' && (k.startsWith(versionPrefix(id)) || k.startsWith(versionDeckPrefix(id)) || k.startsWith(assetPrefix(id))),
   );
-  await delMany([deckKey(id), ...versionKeys]);
+  await delMany([deckKey(id), ...ownedKeys]);
+  stored.delete(id);
 }
 
 // Version history: named snapshots of a deck, kept alongside it in IndexedDB.
@@ -110,7 +149,7 @@ export interface StoredDeck {
 
 export async function listStoredDecks(): Promise<StoredDeck[]> {
   const all = (await keys()).filter((k) => typeof k === 'string' && k.startsWith('deck:')) as string[];
-  const decks = (await Promise.all(all.map((k) => get(k)))) as (Deck | undefined)[];
+  const decks = await Promise.all(all.map(async (k) => readDeck(await get(k))));
   return all
     .map((key, i) => ({ key, deck: decks[i] }))
     .filter((e): e is StoredDeck => !!e.deck && Array.isArray(e.deck.slides))
