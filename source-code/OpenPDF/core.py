@@ -18,6 +18,7 @@ import fitz
 from PIL import Image
 from text_tools import find_matches, replace_match, select_text
 from rich_boxes import apply_redactions, purge_overlays
+from outline_tools import append_bookmarks, copied_bookmarks
 
 
 def removed_summary(fields, comments):
@@ -419,7 +420,9 @@ class PDF:
             for path in paths:
                 sources.append(PDF(path, passwords.get(path, '')))
             for source in sources:
+                first_page = len(self.doc)
                 self.doc.insert_pdf(source.doc)
+                append_bookmarks(self.doc, copied_bookmarks(source.doc, first_page))
         finally:
             for source in sources:
                 source.close()
