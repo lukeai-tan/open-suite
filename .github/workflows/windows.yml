@@ -227,9 +227,11 @@ jobs:
         run: xvfb-run -a release/linux-unpacked/openslides --smoke-test
       # Line coverage per area, checked against scripts/coverage-floor.json.
       - name: Test coverage floor
+        timeout-minutes: 3
         run: |
           python -m pip install --quiet coverage==7.17.3
-          node scripts/coverage.mjs
+          # Exercise the Tk search regressions instead of skipping them without a display.
+          xvfb-run -a node scripts/coverage.mjs
       - name: Build combined OpenSuite
         run: npm run build:desktop
       - name: Check suite and both bundled editors
