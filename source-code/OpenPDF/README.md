@@ -51,10 +51,16 @@ OpenPDF provides direct PDF editing and navigation inside the OpenSuite workspac
   sidebar scrolls when you hold the drag near its edges. The moved page remains
   selected; Undo and Redo restore page order, including its text boxes.
 - **Edit → Edit text boxes:** shows section outlines. Click a section and type
-  directly on the page. Letters shift immediately as you type or Backspace.
-  The lower-right handle resizes the box and changes wrapping. Click outside,
+  directly on the page, with the caret placed near the character you click,
+  including when zoomed or scrolled. Letters shift immediately as you type or
+  Backspace; the editing frame grows to keep wrapped lines visible and shrinks
+  again when text is shortened. The lower-right handle resizes the box and
+  changes wrapping. Click outside,
   Apply, or Ctrl+Enter to apply; Escape cancels. Ctrl+Z/Ctrl+Y work within the
-  active editor. The exported PDF reuses the original embedded font and background.
+  active editor; Ctrl+A selects all text in that section. If text needs more
+  space than remains on the page, the editor warns you to widen the box, move it
+  upward or shorten the text. An unsuccessful Apply keeps your typed text so
+  you can correct it. The exported PDF reuses the original embedded font and background.
   Drag the purple border to move **existing PDF sections**, too. Shorter edits
   collapse unused blank lines within that section and their bounds shrink to the
   remaining text. Narrower boxes expand vertically into available space at the
@@ -160,7 +166,9 @@ document font size and zoom do not distort button labels.
 
 Pointer movement updates only the Tk overlay, coalesced into 16 ms frames.
 PDF serialization, text extraction and PDF rasterization never run in the drag
-handler. Native editor previews copy just the current page; text removal groups
+handler. Native text fitting is coalesced separately and uses both PDF font
+metrics and actual screen wrapping; opening and applying an unchanged section
+adds no undo step. Native editor previews copy just the current page; text removal groups
 contiguous glyphs into line segments rather than creating an annotation for every
 character. Text geometry, embedded fonts and the last two page rasters are cached.
 Only the changed page is invalidated after an edit; thumbnails render on demand
@@ -203,4 +211,3 @@ study, pricing evidence or feature-parity benchmark is claimed yet.
 ## License
 
 AGPL-3.0-or-later; see LICENSE and THIRD_PARTY.md.
-

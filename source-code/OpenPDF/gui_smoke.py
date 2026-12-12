@@ -1,5 +1,6 @@
 """Exercise real Tk selection and replacement controls in the Windows EXE."""
 import tempfile
+import time
 from pathlib import Path
 import fitz
 import tkinter as tk
@@ -28,6 +29,15 @@ def exercise_app(app):
         for child in widget.winfo_children():
             yield child
             yield from descendants(child)
+    def focus(widget):
+        # Window-manager focus changes can arrive after update() returns,
+        # especially after closing dialogs. Send keys only once focus is real.
+        widget.focus_force()
+        deadline = time.perf_counter() + 2
+        while widget.focus_get() is not widget and time.perf_counter() < deadline:
+            app.update()
+            time.sleep(.002)
+        assert widget.focus_get() is widget, 'Control did not receive keyboard focus'
     controls = list(descendants(app))
     entries = [w for w in controls if w.winfo_class() == 'TEntry']
     entries[0].insert(0, 'problem')
@@ -70,14 +80,26 @@ def exercise_app(app):
     app.update()
     assert app.inline is not None, 'Click did not open inline editor'
     editor = app.inline
-    editor.widget.focus_force()
+    assert editor.widget.index('insert') == '1.1', 'Opening existing text lost the clicked caret position'
+    focus(editor.widget)
+    editor.widget.event_generate('<Control-a>')
+    app.update()
+    assert editor.widget.get('sel.first', 'sel.last') == 'Editable text', 'Ctrl+A did not select the section'
+    editor.widget.tag_remove('sel', '1.0', 'end')
     editor.widget.mark_set('insert', '1.4')
     editor.widget.insert('insert', 'X')
     app.update()
     assert editor.widget.get('1.0', 'end-1c') == 'EditXable text'
+    focus(editor.widget)
     editor.widget.event_generate('<BackSpace>')
     app.update()
     assert editor.widget.get('1.0', 'end-1c') == 'Editable text', 'Backspace did not edit live'
+    height = editor.widget.winfo_height()
+    editor.widget.insert('end-1c', ' with enough extra words to wrap into several visible editing lines.')
+    app.after(150, app.quit)
+    app.mainloop()
+    app.update()
+    assert editor.widget.winfo_height() > height and editor.widget.bbox('end-2c'), 'Live wrapping hid typed text'
     editor.widget.delete('1.0', 'end')
     editor.widget.insert('1.0', 'Live edit')
     editor.key_commit()
@@ -717,4 +739,3 @@ def exercise_app(app):
     exercise_interactions(app)
     from gui_layout_checks import exercise_layout
     exercise_layout(app)
-
