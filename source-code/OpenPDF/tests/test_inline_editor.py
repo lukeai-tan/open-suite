@@ -206,6 +206,66 @@ class InlineEditorTests(unittest.TestCase):
         self.assertEqual(self.app.history, [])
         self.assertEqual(self.app.pdf.doc[0].get_text(), self.original)
 
+    def test_font_without_cmap_opens_edits_and_saves_with_original_font(self):
+        from tests.test_text_tools_edges import embedded_pdf, no_cmap_font, FONT_NAME
+        pdf = embedded_pdf('Café menu', no_cmap_font())
+        try:
+            self.app.pdf.restore(pdf.bytes())
+        finally:
+            pdf.close()
+        self.app.refresh()
+        self.app.update()
+        self.section = self.app.native_sections()[0]
+        original = self.app.pdf.doc[0].get_text()
+        editor = self.open_editor()
+        self.assertEqual(editor.widget.get('1.0', 'end-1c'), 'Café menu')
+        self.assertEqual(self.app.pdf.doc[0].get_text(), original)
+        self.assertEqual(self.app.history, [])
+        editor.widget.delete('1.0', 'end')
+        editor.widget.insert('1.0', 'Café Café')
+        self.settle()
+        editor.commit()
+        self.assertIsNone(self.app.inline)
+        self.assertEqual(len(self.app.history), 1)
+        with tempfile.TemporaryDirectory() as folder:
+            output = str(Path(folder) / 'edited.pdf')
+            with patch.object(self.app, 'output', return_value=output):
+                self.app.save()
+            with fitz.open(output) as saved:
+                self.assertEqual(saved[0].get_text().strip(), 'Café Café')
+                spans = [s for b in saved[0].get_text('dict')['blocks']
+                         for line in b.get('lines', []) for s in line['spans']]
+                self.assertEqual({s['font'] for s in spans}, {FONT_NAME})
+        self.app.undo()
+        self.assertEqual(self.app.pdf.doc[0].get_text(), original)
+        self.app.redo()
+        self.assertEqual(self.app.pdf.doc[0].get_text().strip(), 'Café Café')
+
+    def test_zero_width_spaces_remain_visible_when_opening_typing_and_applying(self):
+        from tests.test_text_tools_edges import embedded_pdf, zero_space_font
+        pdf = embedded_pdf('Hello embedded world', zero_space_font())
+        try:
+            self.app.pdf.restore(pdf.bytes())
+        finally:
+            pdf.close()
+        self.app.refresh()
+        self.app.update()
+        self.section = self.app.native_sections()[0]
+        editor = self.open_editor()
+        self.assertEqual(editor.widget.get('1.0', 'end-1c'), 'Hello embedded world')
+        self.assertGreater(editor.font.measure(' '), 0)
+        self.assertGreater(editor.pdf_font.text_length(' '), 0)
+        editor.widget.delete('1.0', 'end')
+        editor.widget.insert('1.0', 'Hello world')
+        self.settle()
+        self.assertEqual(editor.widget.get('1.0', 'end-1c'), 'Hello world')
+        editor.commit()
+        self.app.pdf.restore(self.app.pdf.bytes())
+        revised = self.app.native_sections()[0]
+        self.assertEqual(revised['text'], 'Hello world')
+        (space,) = [c for c in revised['chars'] if c['c'] == ' ']
+        self.assertGreater(space['bbox'][2] - space['bbox'][0], 0)
+
     def test_click_second_line_uses_pdf_glyphs_and_logical_text_row(self):
         self.app.pdf.doc[0].insert_text((70, 350), 'First line words\nSecond line words',
                                        fontsize=18, fontname='hebo')

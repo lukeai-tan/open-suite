@@ -17,6 +17,20 @@ Results are recorded in Actions; this is not an exhaustive visual compatibility 
 
 ## Use
 
+### File browsing on Linux and WSL
+
+Open, Save, multi-file imports and folder selection use a desktop file picker
+when one is installed: GTK through `zenity`, or KDE through `kdialog` on KDE.
+These provide the desktop's folder navigation, bookmarks and file list. OpenPDF
+remembers the last selected folder during the current session and keeps its
+window repainting while you browse. Cancel closes the picker without opening
+another dialog. Save retains file-extension and overwrite protection.
+
+On Ubuntu/WSL, install the optional picker with `sudo apt install zenity`.
+KDE users can install `kdialog`. WSL needs working GUI support such as WSLg.
+If neither helper is available, or the selected helper cannot launch, OpenPDF
+uses Tk's standard picker. Windows keeps its existing Windows file dialogs.
+
 ### Direct editing and navigation
 
 OpenPDF provides direct PDF editing and navigation inside the OpenSuite workspace:
@@ -86,9 +100,10 @@ OpenPDF provides direct PDF editing and navigation inside the OpenSuite workspac
 
 Inline editing currently handles upright pages and horizontal text. OCR is
 needed for scanned text. Existing PDF sections keep their original font size.
-Overlapping text boxes are permitted. Fonts
-missing replacement glyphs cannot be silently substituted. While typing, the
-editor uses a sampled solid background; applying retains the PDF's actual
+Overlapping text boxes are permitted. Missing font character maps and zero-width
+spaces are repaired from glyph and width information retained in the PDF when
+available. Fonts missing replacement glyphs cannot be silently substituted.
+While typing, the editor uses a sampled solid background; applying retains the PDF's actual
 background graphics. Added boxes offer Arial, Times New Roman and Courier New
 with Latin characters. Tk and PDF font metrics can differ slightly; overflow is
 reported rather than clipping text. Redacting or replacing text within an added

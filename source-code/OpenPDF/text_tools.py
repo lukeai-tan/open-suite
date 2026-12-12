@@ -9,6 +9,7 @@ from bisect import bisect_right
 from collections import deque
 from itertools import chain, groupby
 from operator import ge, itemgetter
+from statistics import median
 import fitz
 from rich_boxes import apply_redactions
 
@@ -258,10 +259,13 @@ def select_text(page, start, end, all_lines=None):
 
 
 def font_for(doc, page, style, text):
-    """Reuse embedded font outlines; repair subsets lacking a Unicode cmap."""
+    """Reuse embedded outlines; recover missing character maps and space widths."""
     name = style['font']
     def plain(value):
         return value.split('+')[-1].replace(' ', '').lower()
+    def usable(font):
+        return (all(font.has_glyph(ord(c)) for c in set(text))
+                and (' ' not in text or font.text_length(' ') > 0))
     for xref, ext, kind, base, resource, *_ in page.get_fonts(full=True):
         if plain(base) != plain(name):
             continue
@@ -272,23 +276,42 @@ def font_for(doc, page, style, text):
                 cache = doc._opdf_fonts = {}
             key = (plain(name), hashlib.sha256(data).digest())
             cached = cache.get(key)
-            if cached and all(cached[0].has_glyph(ord(c)) for c in set(text)):
+            if cached and usable(cached[0]):
                 return cached
             font = fitz.Font(fontbuffer=data)
-            if not all(font.has_glyph(ord(c)) for c in text):
+            if not usable(font):
                 # ReportLab subsets often carry only a Mac cmap. PDF text traces
                 # supply the actual Unicode -> glyph-id mapping without guessing.
-                from fontTools.ttLib import TTFont
+                from fontTools.ttLib import TTFont, newTable
                 from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
                 tt = TTFont(io.BytesIO(data))
+                if 'cmap' not in tt:
+                    # PDF producers may omit the table entirely: rendering uses
+                    # the PDF's encoding, which we recover from text traces below.
+                    tt['cmap'] = newTable('cmap')
+                    tt['cmap'].tableVersion = 0
+                    tt['cmap'].tables = []
                 mapping = dict(tt.getBestCmap() or {})
                 glyph_count = len(tt.getGlyphOrder())
+                space_widths = {}
+                units = tt['head'].unitsPerEm if 'head' in tt else None
                 for source_page in doc:
                     for trace in source_page.get_texttrace():
                         if plain(trace['font']) == plain(name):
-                            for unicode, gid, *_ in trace['chars']:
+                            for unicode, gid, origin, box in trace['chars']:
                                 if 0 <= unicode <= 0xFFFF and 0 < gid < glyph_count:
                                     mapping[unicode] = tt.getGlyphName(gid)
+                                    if unicode == 32 and units and trace['size'] > 0 and box[2] > box[0]:
+                                        advance = (box[2] - box[0]) / trace['size'] * units
+                                        space_widths.setdefault(mapping[unicode], []).append(advance)
+                # PDF width tables can retain a space advance that the embedded
+                # program sets to zero. Restore only an observed width for that
+                # exact glyph; never invent a width or substitute another font.
+                space = mapping.get(32)
+                if space in space_widths and 'hmtx' in tt:
+                    advance, bearing = tt['hmtx'][space]
+                    if advance == 0:
+                        tt['hmtx'][space] = (round(median(space_widths[space])), bearing)
                 # Some PDF subsets have a Macintosh-only cmap. Recover its
                 # ASCII glyphs after verifying it agrees with observed PDF text.
                 # Do not guess the custom high-byte encoding used by subsets.
@@ -312,6 +335,9 @@ def font_for(doc, page, style, text):
             if missing:
                 raise ValueError('The embedded font lacks these replacement characters: ' + ''.join(missing) +
                                  '. Choose text supported by the font. The document was not changed.')
+            if not usable(font):
+                raise ValueError('Cannot safely recover the embedded font\'s space width from this PDF. '
+                                 'No font substitution was made. The document was not changed.')
             cache[key] = (font, data, None)
             if len(cache) > 32:
                 del cache[next(iter(cache))]
@@ -385,5 +411,4 @@ def replace_match(doc, match, text):
         color = fitz.sRGB_to_pdf(style['color'])
         page.insert_text(match['origin'], text, fontname=alias, fontsize=style['size'],
                          color=color, fill_opacity=style.get('alpha', 255) / 255)
-
 

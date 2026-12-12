@@ -10,7 +10,8 @@ import time
 import traceback
 import threading
 import tkinter as tk
-from tkinter import ttk, filedialog as fd, simpledialog as sd, messagebox as mb, colorchooser
+from tkinter import ttk, simpledialog as sd, messagebox as mb, colorchooser
+import file_dialogs as fd
 from pathlib import Path
 import webbrowser
 from versions import (save_version, list_versions, read_version, delete_version, version_file, next_removal,
@@ -184,7 +185,7 @@ class App(tk.Tk):
     def open(self):
         if not self.confirm_discard():
             return
-        path = fd.askopenfilename(filetypes=[('PDF documents', '*.pdf')])
+        path = fd.askopenfilename(parent=self, filetypes=[('PDF documents', '*.pdf')])
         if path:
             self.load(path)
 
@@ -205,7 +206,7 @@ class App(tk.Tk):
         self.refresh()
 
     def output(self, ext):
-        return fd.asksaveasfilename(defaultextension=ext, filetypes=[(ext.upper(), '*' + ext)])
+        return fd.asksaveasfilename(parent=self, defaultextension=ext, filetypes=[(ext.upper(), '*' + ext)])
 
     def save(self):
         self.require()
@@ -607,7 +608,7 @@ class App(tk.Tk):
 
     def merge(self):
         self.require()
-        paths = fd.askopenfilenames(filetypes=[('PDF', '*.pdf')])
+        paths = fd.askopenfilenames(parent=self, filetypes=[('PDF', '*.pdf')])
         if paths:
             passwords = {}
             for path in paths:
@@ -624,7 +625,7 @@ class App(tk.Tk):
 
     def split(self):
         self.require()
-        folder = fd.askdirectory()
+        folder = fd.askdirectory(parent=self)
         if folder:
             if any(Path(folder).glob('page-*.pdf')):
                 raise ValueError('Choose a folder without existing page-*.pdf files.')
@@ -825,7 +826,7 @@ class App(tk.Tk):
 
     def image(self):
         rect = self.rect()
-        path = fd.askopenfilename(filetypes=[('Images', '*.png *.jpg *.jpeg')])
+        path = fd.askopenfilename(parent=self, filetypes=[('Images', '*.png *.jpg *.jpeg')])
         if path:
             self.change(lambda: self.pdf.add_image(self.index, rect, path))
 
@@ -1058,14 +1059,14 @@ class App(tk.Tk):
         self.require()
         if not self.pdf.fields():
             raise ValueError('No interactive fields to export.')
-        path = fd.asksaveasfilename(defaultextension='.xfdf', filetypes=[('XFDF form data', '*.xfdf')])
+        path = fd.asksaveasfilename(parent=self, defaultextension='.xfdf', filetypes=[('XFDF form data', '*.xfdf')])
         if path:
             count = self.pdf.export_form_data(path)
             self.status.set(f'Exported {count} field value(s) to XFDF.')
 
     def import_form(self):
         self.require()
-        path = fd.askopenfilename(filetypes=[('Form data', '*.xfdf *.xml')])
+        path = fd.askopenfilename(parent=self, filetypes=[('Form data', '*.xfdf *.xml')])
         if not path:
             return
         result, refused = {}, []
@@ -1170,7 +1171,7 @@ class App(tk.Tk):
             ttk.Label(frame, text=label).grid(row=r, column=0, sticky='w', padx=(0, 10), pady=4)
             ttk.Entry(frame, textvariable=var, width=30, show='*' if hide else '').grid(row=r, column=1, pady=4)
         def create():
-            path = fd.asksaveasfilename(defaultextension='.p12', filetypes=[('Digital ID', '*.p12')])
+            path = fd.asksaveasfilename(parent=self, defaultextension='.p12', filetypes=[('Digital ID', '*.p12')])
             if not path:
                 return
             PDF.create_signing_id(path, name.get(), password.get(), org.get())
@@ -1184,7 +1185,7 @@ class App(tk.Tk):
 
     def sign_document(self):
         self.require()
-        pkcs12_path = fd.askopenfilename(title='Choose your digital ID', filetypes=[('Digital ID', '*.p12 *.pfx')])
+        pkcs12_path = fd.askopenfilename(parent=self, title='Choose your digital ID', filetypes=[('Digital ID', '*.p12 *.pfx')])
         if not pkcs12_path:
             return
         window = tk.Toplevel(self)
@@ -1303,7 +1304,7 @@ class App(tk.Tk):
 
     def png(self):
         self.require()
-        folder = fd.askdirectory()
+        folder = fd.askdirectory(parent=self)
         if folder:
             if any(Path(folder).glob('page-*.png')):
                 raise ValueError('Choose a folder without existing page-*.png files.')
@@ -1312,7 +1313,7 @@ class App(tk.Tk):
 
     def compare(self):
         self.require()
-        other = fd.askopenfilename(filetypes=[('PDF', '*.pdf')])
+        other = fd.askopenfilename(parent=self, filetypes=[('PDF', '*.pdf')])
         password = self.ask_password(other) if other else ''
         if password is None:
             return  # cancelled
@@ -1534,23 +1535,23 @@ class App(tk.Tk):
         window.grab_set()
 
     def from_images(self):
-        paths = fd.askopenfilenames(filetypes=[('Images', '*.png *.jpg *.jpeg *.tif *.tiff')])
+        paths = fd.askopenfilenames(parent=self, filetypes=[('Images', '*.png *.jpg *.jpeg *.tif *.tiff')])
         path = self.output('.pdf') if paths else None
         if path:
             images_to_pdf(paths, path)
             self.status.set(f'Created {path}')
 
     def from_office(self):
-        path = fd.askopenfilename(filetypes=[('Office documents', '*.docx *.doc *.xlsx *.pptx *.odt')])
-        folder = fd.askdirectory() if path else None
+        path = fd.askopenfilename(parent=self, filetypes=[('Office documents', '*.docx *.doc *.xlsx *.pptx *.odt')])
+        folder = fd.askdirectory(parent=self) if path else None
         if folder:
             if (Path(folder) / (Path(path).stem + '.pdf')).exists():
                 raise ValueError('Output already exists. Choose a different folder.')
             self.background(lambda: office_to_pdf(path, folder), lambda p: self.status.set(f'Created {p}'), 'Converting with LibreOffice…')
 
     def batch(self):
-        paths = fd.askopenfilenames(filetypes=[('PDF', '*.pdf')])
-        folder = fd.askdirectory() if paths else None
+        paths = fd.askopenfilenames(parent=self, filetypes=[('PDF', '*.pdf')])
+        folder = fd.askdirectory(parent=self) if paths else None
         if not folder:
             return
         targets = [Path(folder) / (Path(p).stem + '-compressed.pdf') for p in paths]
