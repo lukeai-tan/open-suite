@@ -456,7 +456,7 @@ class App(tk.Tk):
                     return
             for section in reversed(self.native_sections()):
                 if fitz.Rect(section['rect']).contains(point):
-                    self.guard(lambda: self.begin_inline(section))
+                    self.guard(lambda: self.begin_inline(section, point))
                     break
             return
         self.origin = (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
@@ -516,10 +516,10 @@ class App(tk.Tk):
         self.render()
         self.status.set('Edit text boxes: click an outlined section and type directly. Click outside to apply; Escape cancels.')
 
-    def begin_inline(self, section):
+    def begin_inline(self, section, point=None):
         self.hide_context()
         self.clear_selection()
-        self.inline = InlineEditor(self, section)
+        self.inline = InlineEditor(self, section, point)
 
     def begin_box(self, box):
         self.hide_context()
@@ -1972,4 +1972,3 @@ if __name__ == '__main__':
         app.destroy()
     else:
         App().mainloop()
-

@@ -7,14 +7,14 @@ import tkinter as tk
 from tkinter import ttk, font as tkfont
 import fitz
 from PIL import Image, ImageTk
-from box_tools import edit_section, remove_section
+from box_tools import compact_text, edit_section, remove_section, wrap_text
 from text_tools import font_for
 from render_tools import pixmap_image
 from ui_tools import TextCaret, isolated_screen_font
 
 
 class InlineEditor:
-    def __init__(self, app, section):
+    def __init__(self, app, section, point=None):
         self.app, self.section = app, section
         self.index = app.index
         self.rect = fitz.Rect(section['rect'])
@@ -23,6 +23,8 @@ class InlineEditor:
         self.widget = None
         self.after_id = None
         self.pending_position = None
+        self.pending_fit = None
+        self.minimum_height = self.rect.height
         self.last_size = None
         self.bounds = fitz.Rect(app.pdf.doc[self.index].rect)
         style = section['style']
@@ -30,6 +32,7 @@ class InlineEditor:
         if page.rotation:
             raise ValueError('Rotate the page upright before using inline text editing.')
         face, data, alias = font_for(app.pdf.doc, page, style, section['text'].replace('\n', ''))
+        self.pdf_font = face
         family = style['font'].replace('-', ' ')
         if data and sys.platform == 'win32':
             family, screen_data = isolated_screen_font(data)
@@ -101,16 +104,44 @@ class InlineEditor:
         self.widget.bind('<Control-z>', lambda e: self.local_undo())
         self.widget.bind('<Control-h>', lambda e: 'break')
         self.widget.bind('<Control-y>', lambda e: self.local_redo())
+        self.widget.bind('<Control-a>', lambda e: self.select_all())
         self.widget.bind('<Control-f>', app.find_shortcut)
         self.widget.bind('<Control-MouseWheel>', app.wheel)
         self.widget.bind('<<Modified>>', self.modified)
         self.caret = TextCaret(self.widget, lambda: (self.font, f'#{style["color"]:06x}'))
         self.widget.edit_modified(False)
         self.widget.focus_set()
-        self.widget.mark_set('insert', 'end-1c')
+        # A new canvas window needs one layout pass before Tk can resolve @x,y.
+        # Non-pointer callers (such as Edit section) keep the end-caret default.
+        self.widget.update_idletasks()
+        index = 'end-1c' if point is None else self.index_at(point)
+        self.widget.mark_set('insert', index)
         self.widget.see('insert')
         self.caret.schedule()
         app.status.set('Editing directly: type or Backspace to reflow. Click outside / Ctrl+Enter to apply; Escape cancels.')
+        self.schedule_fit()
+
+    def index_at(self, point):
+        # Place the insertion point using the glyphs the user actually clicked,
+        # rather than a possibly different screen font or its wrapped rows.
+        rows = []
+        for char in sorted(self.section['chars'], key=lambda c: (round(c['origin'][1], 1), c['origin'][0])):
+            if not rows or abs(rows[-1][0]['origin'][1] - char['origin'][1]) > .5:
+                rows.append([])
+            rows[-1].append(char)
+        if '\n'.join(''.join(c['c'] for c in row) for row in rows) == self.section['text']:
+            line = min(range(len(rows)), key=lambda n: abs(
+                point.y - (rows[n][0]['bbox'][1] + rows[n][0]['bbox'][3]) / 2))
+            column = 0
+            for char in rows[line]:
+                if point.x < (char['bbox'][0] + char['bbox'][2]) / 2:
+                    break
+                column += len(char['c'])
+            return f'{line + 1}.{column}'
+        # Retain a safe widget-coordinate fallback for unusual extraction order.
+        return self.widget.index(
+            f'@{round((point.x - self.rect.x0) * self.app.zoom + 2)},'
+            f'{round((point.y - self.rect.y0) * self.app.zoom + 2)}')
 
     def position(self):
         z = self.app.zoom
@@ -128,7 +159,7 @@ class InlineEditor:
                                              (x0+width, y0, x0+width+3, y0+height)]):
             canvas.coords(item, *coords)
             canvas.tag_raise(item)
-        x, y = self.rect.x1 * z + 24, self.rect.y1 * z + 24
+        x, y = x0 + width - 2, y0 + height
         self.app.canvas.coords(self.handle, x - 5, y - 5, x + 5, y + 5)
         self.app.canvas.tag_raise(self.handle)
         left, top = canvas.canvasx(0), canvas.canvasy(0)
@@ -167,6 +198,7 @@ class InlineEditor:
         dy = max(-original.y0, min(bounds.height - original.y1, (self.app.canvas.canvasy(event.y) - y) / self.app.zoom))
         self.rect = original + (dx, dy, dx, dy)
         self.request_position()
+        self.schedule_fit()
         return 'break'
 
     def resize(self, event):
@@ -174,7 +206,9 @@ class InlineEditor:
         y = (self.app.canvas.canvasy(event.y) - 24) / self.app.zoom
         self.rect.x1 = max(self.rect.x0 + 20, min(self.bounds.width, x))
         self.rect.y1 = max(self.rect.y0 + 12, min(self.bounds.height, y))
+        self.minimum_height = self.rect.height
         self.request_position()
+        self.schedule_fit()
         return 'break'
 
     def modified(self, event=None):
@@ -183,13 +217,64 @@ class InlineEditor:
         self.widget.edit_modified(False)
         text = self.widget.get('1.0', 'end-1c')
         self.app.status.set(f'Editing {len(text)} characters · original {self.section["style"]["size"]:g} pt · Ctrl+Enter applies, Escape cancels.')
+        self.schedule_fit()
+
+    def schedule_fit(self):
+        if self.pending_fit is not None:
+            self.app.after_cancel(self.pending_fit)
+        self.pending_fit = self.app.after(75, self.fit_live)
+
+    def fit_live(self):
+        if self.pending_fit is not None:
+            self.app.after_cancel(self.pending_fit)
+            self.pending_fit = None
+        if self.closed:
+            return
+        text = self.widget.get('1.0', 'end-1c')
+        try:
+            # Use the export's wrapping and baseline spacing, plus Tk's actual
+            # display rows: the screen font can be wider than the PDF font.
+            rows = wrap_text(compact_text(text), self.pdf_font,
+                             self.section['style']['size'], self.rect.width)
+            section = self.section
+            ascent = section.get('ascent', section['origin'][1] - section['rect'][1])
+            descent = section.get('descent', self.minimum_height - ascent)
+            pdf_height = ascent + max(0, len(rows) - 1) * section['line_height'] + descent
+            display_rows = int(self.widget.tk.call(self.widget._w, 'count', '-update',
+                                                   '-displaylines', '1.0', 'end'))
+            screen_height = max(1, display_rows) * self.linespace / self.app.zoom
+            available = self.bounds.y1 - self.rect.y0
+            height = min(available, max(self.minimum_height, pdf_height, screen_height))
+            if abs(self.rect.height - height) > .01:
+                self.rect.y1 = self.rect.y0 + height
+                self.request_position()
+            if pdf_height > available + .5:
+                self.app.status.set('Text needs more height than remains on this page. '
+                                    'Widen the box, move it upward or shorten the text.')
+            elif screen_height > available:
+                self.app.status.set('Not all text fits in this editing frame. '
+                                    'Widen the box, move it upward or shorten the text.')
+            else:
+                self.app.status.set(f'Editing {len(text)} characters · original '
+                                    f'{section["style"]["size"]:g} pt · Ctrl+Enter applies, Escape cancels.')
+            if screen_height <= available:
+                self.widget.yview_moveto(0)
+            else:
+                self.widget.see('insert')
+            self.caret.schedule()
+        except ValueError as exc:
+            self.app.status.set(str(exc))
 
     def commit(self):
         if self.closed:
             return
         text = self.widget.get('1.0', 'end-1c')
         app = self.app
-        if text == self.section['text'] and tuple(self.rect) == self.section['rect']:
+        original = fitz.Rect(self.section['rect'])
+        # Growing the preview for screen font metrics alone is not a PDF edit.
+        same_geometry = (self.rect.x0, self.rect.y0, self.rect.x1, self.minimum_height) == (
+            original.x0, original.y0, original.x1, original.height)
+        if text == self.section['text'] and same_geometry:
             self.close()
             app.render()
             return
@@ -222,6 +307,9 @@ class InlineEditor:
         if self.pending_position is not None:
             self.app.after_cancel(self.pending_position)
             self.pending_position = None
+        if self.pending_fit is not None:
+            self.app.after_cancel(self.pending_fit)
+            self.pending_fit = None
         self.app.canvas.delete('inline')
         self.app.canvas.configure(cursor='')
         self.widget.destroy()
@@ -254,3 +342,9 @@ class InlineEditor:
             pass
         return 'break'
 
+    def select_all(self):
+        self.widget.tag_add('sel', '1.0', 'end-1c')
+        self.widget.mark_set('insert', 'end-1c')
+        self.widget.see('insert')
+        self.caret.schedule()
+        return 'break'
