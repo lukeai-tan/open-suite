@@ -63,6 +63,18 @@ class InlineEditorTests(unittest.TestCase):
         self.settle()
         return self.app.inline
 
+    def focus_editor(self, editor):
+        # Synthetic key events require actual keyboard focus. Window-manager
+        # focus delivery can lag behind a widget's focus_set()/focus_force().
+        editor.widget.focus_force()
+        end = time.perf_counter() + 2
+        while time.perf_counter() < end:
+            self.app.update()
+            if editor.widget.focus_get() is editor.widget:
+                return
+            time.sleep(.002)
+        self.fail('Editor did not receive keyboard focus')
+
     def test_click_places_caret_near_character_at_zoom_and_scroll(self):
         for zoom in (1, 2):
             with self.subTest(zoom=zoom):
@@ -115,8 +127,7 @@ class InlineEditorTests(unittest.TestCase):
 
     def test_select_all_and_local_undo_redo_leave_document_history_alone(self):
         editor = self.open_editor()
-        editor.widget.focus_force()
-        self.app.update()
+        self.focus_editor(editor)
         editor.widget.event_generate('<Control-a>')
         self.app.update()
         self.assertEqual(editor.widget.get('sel.first', 'sel.last'), self.section['text'])
@@ -163,6 +174,7 @@ class InlineEditorTests(unittest.TestCase):
         editor.widget.delete('1.0', 'end')
         editor.widget.insert('1.0', text)
         self.settle()
+        self.focus_editor(editor)
         editor.widget.event_generate('<Control-Return>')
         self.app.update()
         self.assertIsNone(self.app.inline)
@@ -248,8 +260,7 @@ class InlineEditorTests(unittest.TestCase):
 
     def test_typing_keeps_keyboard_focus_through_live_reflow(self):
         editor = self.open_editor()
-        editor.widget.focus_force()
-        self.app.update()
+        self.focus_editor(editor)
         self.assertIs(editor.widget.focus_get(), editor.widget)
         editor.widget.mark_set('insert', 'end-1c')
         editor.widget.insert('insert', ' with enough additional words to wrap into several visible lines.')
