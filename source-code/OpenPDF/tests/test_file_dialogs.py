@@ -1,6 +1,7 @@
 """Desktop picker contracts, cancellation and real Tk modal event processing."""
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -125,20 +126,25 @@ class PickerTests(unittest.TestCase):
             confirm.assert_not_called()
 
     def test_kde_operations_use_qt_filters_and_decode_local_multiple_urls(self):
-        for kind, option in [('open', '--getopenfilename'), ('save', '--getsavefilename'),
-                             ('directory', '--getexistingdirectory'), ('multiple', '--getopenurl')]:
-            with self.subTest(kind=kind):
-                command = dialogs._command('kdialog', '/usr/bin/kdialog', kind,
-                                           {'filetypes': [('PDF', '*.pdf')]}, None, 'unused')
-                self.assertIn(option, command)
-                if kind != 'directory':
-                    self.assertIn('PDF (*.pdf)', command)
-        paths = (self.folder / 'file with space.pdf', self.folder / 'line\nbreak #.pdf')
+        # This mocks a Linux helper, even when the tests run on Windows.
+        folder = PurePosixPath('/tmp/openpdf-picker')
+        options = {'initialdir': str(folder), 'filetypes': [('PDF', '*.pdf')]}
+        paths = (folder / 'file with space.pdf', folder / 'line\nbreak #.pdf')
         output = '\n'.join(path.as_uri() for path in paths) + '\n'
-        with patch.object(dialogs, '_backend', return_value=('kdialog', '/usr/bin/kdialog')), \
-                patch.object(dialogs, '_run', return_value=(0, output)) as run:
-            self.assertEqual(dialogs.askopenfilenames(), tuple(map(str, paths)))
-            self.assertIn('--separate-output', run.call_args.args[0])
+        with patch.object(dialogs.os, 'path', posixpath):
+            for kind, option in [('open', '--getopenfilename'), ('save', '--getsavefilename'),
+                                 ('directory', '--getexistingdirectory'), ('multiple', '--getopenurl')]:
+                with self.subTest(kind=kind):
+                    command = dialogs._command('kdialog', '/usr/bin/kdialog', kind,
+                                               options, None, 'unused')
+                    self.assertIn(option, command)
+                    if kind != 'directory':
+                        self.assertIn('PDF (*.pdf)', command)
+            with patch.object(dialogs, '_backend', return_value=('kdialog', '/usr/bin/kdialog')), \
+                    patch.object(dialogs, '_run', return_value=(0, output)) as run:
+                self.assertEqual(dialogs.askopenfilenames(**options), tuple(map(str, paths)))
+                self.assertIn('--multiple', run.call_args.args[0])
+                self.assertIn('--separate-output', run.call_args.args[0])
         for value in ('https://example.org/file.pdf\n', 'file://remotehost/file.pdf\n'):
             with self.assertRaisesRegex(ValueError, 'non-local'):
                 dialogs._paths(value, 'kdialog', 'multiple', 'unused')
@@ -166,7 +172,8 @@ class ModalRunnerTests(unittest.TestCase):
         observed = []
         self.root.after(1, lambda: observed.append(
             self.root.tk.getboolean(self.root.tk.call('tk', 'busy', 'status', self.root._w))))
-        result = dialogs._run([sys.executable, '-c', 'import time; time.sleep(.2); print("selected")'],
+        result = dialogs._run([sys.executable, '-c',
+                              'import sys, time; time.sleep(.2); sys.stdout.buffer.write(b"selected\\n")'],
                               self.root, 'zenity')
         self.assertEqual(result, (0, 'selected\n'))
         self.assertEqual(observed, [True])
