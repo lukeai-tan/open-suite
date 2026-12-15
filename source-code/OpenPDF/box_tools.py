@@ -110,6 +110,15 @@ def text_sections(page):
     return result + layers(page)
 
 
+def section_space_width(section):
+    """Measure word gaps from glyph origins, including PDF TJ positioning."""
+    advances = [following['origin'][0] - char['origin'][0]
+                for char, following in zip(section['chars'], section['chars'][1:])
+                if char['c'] == ' ' and abs(char['origin'][1] - following['origin'][1]) < .1
+                and following['origin'][0] > char['origin'][0]]
+    return statistics.median(advances) if advances else None
+
+
 def wrap_text(text, font, size, width):
     """Preserve explicit newlines and wrap at whitespace, splitting long words."""
     output = []
@@ -167,7 +176,8 @@ def edit_section(doc, index, section, text, rect=None, current_sections=None):
     text = compact_text(text)
     if text:
         clean = text.replace('\n', '').replace('\r', '').replace('\t', ' ')
-        font, data, alias = font_for(doc, page, style, clean)
+        font, data, alias = font_for(doc, page, style, clean,
+                                     space_width=section_space_width(section))
         wrapped = wrap_text(text, font, style['size'], target.width)
         offset = section.get('ascent', section['origin'][1] - original.y0)
         y = target.y0 + offset

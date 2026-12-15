@@ -100,9 +100,14 @@ OpenPDF provides direct PDF editing and navigation inside the OpenSuite workspac
 
 Inline editing currently handles upright pages and horizontal text. OCR is
 needed for scanned text. Existing PDF sections keep their original font size.
-Overlapping text boxes are permitted. Missing font character maps and zero-width
-spaces are repaired from glyph and width information retained in the PDF when
-available. Fonts missing replacement glyphs cannot be silently substituted.
+Overlapping text boxes are permitted. Missing font character maps and unusable
+space widths are repaired from glyph and positioning information retained in the
+PDF when available. For embedded fonts, native editing uses the section's measured
+typical space advance for both wrapping and Apply, including fonts whose tiny
+space glyphs originally relied on separate PDF positioning. Word gaps and copied
+text are checked after save/reopen. This does not reproduce arbitrary per-character
+kerning or differently justified gaps within a section. Fonts missing replacement
+glyphs or requiring an unsupported repair are reported without silent substitution.
 While typing, the editor uses a sampled solid background; applying retains the PDF's actual
 background graphics. Added boxes offer Arial, Times New Roman and Courier New
 with Latin characters. Tk and PDF font metrics can differ slightly; overflow is
