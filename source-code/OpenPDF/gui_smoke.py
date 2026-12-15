@@ -681,7 +681,7 @@ def exercise_app(app):
     print('Version history: snapshot, list and restore passed.')
 
     # Certificate signing: create a digital ID, sign, and verify end to end.
-    from tkinter import filedialog as _fd
+    import file_dialogs as _fd
     from core import PDF
     for child in app.winfo_children():
         if isinstance(child, tk.Toplevel):

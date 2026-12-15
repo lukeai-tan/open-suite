@@ -1,7 +1,9 @@
 """Selection, font reuse and refusals of text_tools beyond the common path."""
 import functools
 import io
+import re
 import unittest
+from unittest.mock import patch
 import fitz
 from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
@@ -11,8 +13,8 @@ from text_tools import find_matches, font_for, removal_rects, replace_match, sel
 FONT_NAME = 'NotoSerif-Regular'
 
 
-def embedded_pdf(text, font_file=None):
-    """A one-page PDF whose text uses an embedded font, named the way producers
+def embedded_pdf(text, font_file=None, extra_text=None):
+    """A PDF whose text uses an embedded font, named the way producers
     name subsets (ABCDEF+PostScriptName). `font_file` replaces the stored font
     program, leaving the page content as written."""
     full = fitz.Font().buffer  # MuPDF's built-in Noto Serif
@@ -21,6 +23,11 @@ def embedded_pdf(text, font_file=None):
     xref = page.insert_font(fontname='F0', fontbuffer=full)
     page.insert_text((50, 100), text, fontname='F0', fontsize=14, color=(0.2, 0.3, 0.7))
     doc.xref_set_key(xref, 'BaseFont', '/ABCDEF+' + FONT_NAME)
+    if extra_text is not None:
+        page = doc.new_page()
+        extra_xref = page.insert_font(fontname='F0', fontbuffer=full)
+        assert extra_xref == xref
+        page.insert_text((50, 100), extra_text, fontname='F0', fontsize=14)
     if font_file:
         stored = [x for x in range(1, doc.xref_length()) if doc.xref_is_stream(x) and doc.xref_stream(x) == full]
         assert len(stored) == 1, stored
@@ -53,6 +60,58 @@ def mac_only_font():
     out = io.BytesIO()
     font.save(out)
     return out.getvalue()
+
+
+@functools.lru_cache(maxsize=None)
+def no_cmap_font():
+    """A PDF font program with neither a cmap nor usable glyph names."""
+    with TTFont(io.BytesIO(mac_only_font())) as font:
+        del font['cmap']
+        out = io.BytesIO()
+        font.save(out)
+    return out.getvalue()
+
+
+@functools.lru_cache(maxsize=None)
+def zero_space_font():
+    """An embedded font with a mapped space glyph whose advance was omitted."""
+    with TTFont(io.BytesIO(fitz.Font().buffer)) as font:
+        space = font.getBestCmap()[32]
+        advance, bearing = font['hmtx'][space]
+        assert advance > 0
+        font['hmtx'][space] = (0, bearing)
+        out = io.BytesIO()
+        font.save(out)
+    return out.getvalue()
+
+
+def positioned_spaces_pdf():
+    """A subset with tiny space metrics and compensating PDF TJ positioning."""
+    with TTFont(io.BytesIO(fitz.Font().buffer)) as font:
+        space = font.getBestCmap()[32]
+        advance, bearing = font['hmtx'][space]
+        units = font['head'].unitsPerEm
+        font['hmtx'][space] = (1, bearing)
+        out = io.BytesIO()
+        font.save(out)
+    pdf = PDF()
+    page = pdf.doc.new_page()
+    xref = page.insert_font(fontname='F0', fontbuffer=out.getvalue())
+    page.insert_text((50, 100), 'Hello embedded world', fontname='F0', fontsize=14,
+                     color=(.2, .3, .7))
+    pdf.doc.xref_set_key(xref, 'BaseFont', '/ABCDEF+' + FONT_NAME)
+    stream = page.get_contents()[0]
+    data = pdf.doc.xref_stream(stream).decode()
+    encoded = re.search(r'\[<([^>]+)>\]TJ', data).group(1)
+    code = f'{fitz.Font(fontbuffer=out.getvalue()).has_glyph(32):04x}'
+    chunks = encoded.split(code)
+    adjustment = (advance - 1) / units * 1000
+    array = '[' + f' -{adjustment:g} '.join(
+        '<' + chunk + (code if i < len(chunks) - 1 else '') + '>'
+        for i, chunk in enumerate(chunks)) + ']TJ'
+    pdf.doc.update_stream(stream, data.replace('[' + '<' + encoded + '>' + ']TJ', array).encode())
+    pdf.restore(pdf.bytes())
+    return pdf
 
 
 def spans(page):
@@ -107,6 +166,14 @@ class RemovalRectTests(unittest.TestCase):
 
     def test_characters_without_area_are_ignored(self):
         self.assertEqual(removal_rects([self.char(10, 10.1), self.char(10, 16, height=-1.9)]), [])
+
+    def test_positioned_space_removal_stops_before_the_following_glyph(self):
+        space = dict(self.char(16, 16.014), c=' ')
+        following = dict(self.char(20, 26), c='B')
+        (rect,) = removal_rects([dict(self.char(10, 16), c='A'), space, following])
+        self.assertGreater(rect.x1, 25)
+        (before,) = removal_rects([dict(self.char(10, 16), c='A'), space])
+        self.assertLess(before.x1, following['origin'][0])
 
 
 class ReplaceRefusalTests(unittest.TestCase):
@@ -205,6 +272,41 @@ class EmbeddedFontTests(unittest.TestCase):
         self.assertIsNone(alias)
         self.assertIs(font_for(pdf.doc, pdf.doc[0], style, 'cab xyz')[0], font)
 
+    def test_section_space_metrics_have_independent_font_cache_entries(self):
+        pdf = positioned_spaces_pdf()
+        self.addCleanup(pdf.close)
+        style = find_matches(pdf.doc, 'Hello')[0]['style']
+        original = font_for(pdf.doc, pdf.doc[0], style, 'Hello', space_width=3.64)[0]
+        for width in (3.64, 1.82, 3.64):
+            font, data, alias = font_for(pdf.doc, pdf.doc[0], style, 'Hello world', space_width=width)
+            self.assertAlmostEqual(font.text_length(' ', fontsize=style['size']), width, places=3)
+            self.assertAlmostEqual(font.text_length('Hello'), original.text_length('Hello'), places=4)
+            self.assertIs(font_for(pdf.doc, pdf.doc[0], style, 'world Hello', space_width=width)[0], font)
+            self.assertTrue(data)
+            self.assertIsNone(alias)
+        self.assertLess(original.text_length(' ', fontsize=style['size']), .02)
+
+    def test_matching_section_space_width_keeps_the_original_font_bytes(self):
+        pdf = self.open('Hello embedded world')
+        style = find_matches(pdf.doc, 'Hello')[0]['style']
+        data = pdf.doc.extract_font(pdf.doc[0].get_fonts()[0][0])[3]
+        width = fitz.Font(fontbuffer=data).text_length(' ', fontsize=style['size'])
+        with patch('fontTools.ttLib.TTFont', side_effect=AssertionError('no repair needed')):
+            font, prepared, alias = font_for(pdf.doc, pdf.doc[0], style, 'Hello world', space_width=width)
+        self.assertEqual(prepared, data)
+        self.assertIsNone(alias)
+
+    def test_unsupported_space_repair_refuses_without_changing_the_document(self):
+        from fontTools.ttLib import TTLibError
+        pdf = positioned_spaces_pdf()
+        self.addCleanup(pdf.close)
+        style = find_matches(pdf.doc, 'Hello')[0]['style']
+        before = pdf.doc.tobytes(no_new_id=True)
+        with patch('fontTools.ttLib.TTFont', side_effect=TTLibError('unsupported program')):
+            with self.assertRaisesRegex(ValueError, 'Cannot safely repair.*space width'):
+                font_for(pdf.doc, pdf.doc[0], style, 'Hello world', space_width=3.64)
+        self.assertEqual(pdf.doc.tobytes(no_new_id=True), before)
+
     def test_subset_with_only_a_macintosh_cmap_is_repaired_from_the_page_text(self):
         subset = mac_only_font()
         self.assertFalse(fitz.Font(fontbuffer=subset).has_glyph(ord('e')), 'the subset alone maps no characters')
@@ -222,6 +324,93 @@ class EmbeddedFontTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lacks these replacement characters: ü'):
             replace_match(pdf.doc, find_matches(pdf.doc, 'menu')[0], 'müsli')
         self.assertEqual(pdf.doc[0].get_text().strip(), 'Café menu')
+
+    def test_missing_cmap_is_rebuilt_from_pdf_text_without_font_substitution(self):
+        subset = no_cmap_font()
+        with TTFont(io.BytesIO(subset)) as font:
+            self.assertNotIn('cmap', font)
+        self.assertFalse(fitz.Font(fontbuffer=subset).has_glyph(ord('e')))
+        pdf = self.open('Café menu', subset)
+        match = find_matches(pdf.doc, 'menu')[0]
+        replace_match(pdf.doc, match, 'Café')
+        pdf.restore(pdf.bytes())
+        self.assertEqual(pdf.doc[0].get_text().strip(), 'Café Café')
+        self.assertEqual({s['font'] for s in spans(pdf.doc[0])}, {FONT_NAME})
+        for span in spans(pdf.doc[0]):
+            for key in ('size', 'color'):
+                self.assertEqual(span[key], match['style'][key], key)
+
+    def test_missing_cmap_does_not_guess_unobserved_characters(self):
+        pdf = self.open('Café menu', no_cmap_font())
+        before = pdf.doc.tobytes(no_new_id=True)
+        with self.assertRaisesRegex(ValueError, 'lacks these replacement characters: Z'):
+            replace_match(pdf.doc, find_matches(pdf.doc, 'menu')[0], 'Z')
+        self.assertEqual(pdf.doc.tobytes(no_new_id=True), before)
+
+    def test_missing_cmap_without_pdf_mappings_gives_a_clear_refusal(self):
+        pdf = self.open('Café menu', no_cmap_font())
+        match = find_matches(pdf.doc, 'menu')[0]
+        before = pdf.doc.tobytes(no_new_id=True)
+        with patch.object(fitz.Page, 'get_texttrace', return_value=[]):
+            with self.assertRaisesRegex(ValueError, 'lacks these replacement characters: Z'):
+                replace_match(pdf.doc, match, 'Z')
+        self.assertEqual(pdf.doc.tobytes(no_new_id=True), before)
+
+    def test_missing_cmap_recovers_characters_observed_on_other_pages_and_caches_font(self):
+        pdf = embedded_pdf('Café menu', no_cmap_font(), extra_text='world')
+        self.addCleanup(pdf.close)
+        self.assertEqual(pdf.doc[1].get_text().strip(), 'world')
+        style = find_matches(pdf.doc, 'menu')[0]['style']
+        font, data, alias = font_for(pdf.doc, pdf.doc[0], style, 'world')
+        self.assertTrue(all(font.has_glyph(ord(c)) for c in 'world'))
+        self.assertIs(font_for(pdf.doc, pdf.doc[0], style, 'row')[0], font)
+        self.assertIsNone(alias)
+        with TTFont(io.BytesIO(data)) as repaired:
+            self.assertIsNotNone(repaired.getBestCmap())
+        # Preparation repairs only the bytes used for subsequent insertion.
+        original_data = pdf.doc.extract_font(pdf.doc[0].get_fonts()[0][0])[3]
+        with TTFont(io.BytesIO(original_data)) as original:
+            self.assertNotIn('cmap', original)
+
+    def test_zero_width_space_is_recovered_from_pdf_widths_and_survives_reopen(self):
+        subset = zero_space_font()
+        self.assertTrue(fitz.Font(fontbuffer=subset).has_glyph(32))
+        self.assertEqual(fitz.Font(fontbuffer=subset).text_length(' '), 0)
+        pdf = self.open('Hello embedded world', subset)
+        match = find_matches(pdf.doc, 'embedded')[0]
+        expected = fitz.Font().text_length(' ', fontsize=match['style']['size'])
+        font, data, alias = font_for(pdf.doc, pdf.doc[0], match['style'], 'Hello world')
+        self.assertAlmostEqual(font.text_length(' ', fontsize=match['style']['size']), expected, places=4)
+        replace_match(pdf.doc, match, 'a word')
+        pdf.restore(pdf.bytes())
+        self.assertFalse(pdf.doc[0].search_for('embedded'))
+        self.assertTrue(pdf.doc[0].search_for('a word'))
+        self.assertTrue(pdf.doc[0].search_for('Hello'))
+        self.assertTrue(pdf.doc[0].search_for('world'))
+        new = next(s for b in pdf.doc[0].get_text('rawdict')['blocks']
+                   for line in b.get('lines', []) for s in line['spans']
+                   if ''.join(c['c'] for c in s['chars']) == 'a word')
+        (space,) = [c for c in new['chars'] if c['c'] == ' ']
+        self.assertAlmostEqual(space['bbox'][2] - space['bbox'][0], expected, places=4)
+        self.assertEqual(new['font'], FONT_NAME)
+
+    def test_cached_font_without_spaces_is_repaired_when_spaces_are_requested(self):
+        pdf = self.open('Hello embedded world', zero_space_font())
+        style = find_matches(pdf.doc, 'Hello')[0]['style']
+        original = font_for(pdf.doc, pdf.doc[0], style, 'Hello')[0]
+        self.assertEqual(original.text_length(' '), 0)
+        repaired = font_for(pdf.doc, pdf.doc[0], style, 'Hello world')[0]
+        self.assertIsNot(repaired, original)
+        self.assertGreater(repaired.text_length(' '), 0)
+        self.assertIs(font_for(pdf.doc, pdf.doc[0], style, 'world Hello')[0], repaired)
+
+    def test_zero_width_space_without_observed_widths_is_refused_before_changes(self):
+        pdf = self.open('Hello', zero_space_font())
+        match = find_matches(pdf.doc, 'Hello')[0]
+        before = pdf.doc.tobytes(no_new_id=True)
+        with self.assertRaisesRegex(ValueError, 'Cannot safely recover.*space width'):
+            replace_match(pdf.doc, match, 'Hello world')
+        self.assertEqual(pdf.doc.tobytes(no_new_id=True), before)
 
 
 if __name__ == '__main__':

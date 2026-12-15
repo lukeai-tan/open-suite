@@ -25,6 +25,33 @@ class BoxTests(unittest.TestCase):
             self.assertEqual(new['style'][key], section['style'][key])
         self.assertEqual(self.pdf.doc[0].get_pixmap().pixel(200, 95), (25, 38, 51))
 
+    def test_positioned_subset_spaces_keep_their_advance_after_apply_and_reopen(self):
+        from tests.test_text_tools_edges import positioned_spaces_pdf
+        pdf = positioned_spaces_pdf()
+        self.addCleanup(pdf.close)
+        section = text_sections(pdf.doc[0])[0]
+        self.assertEqual(section['text'], 'Hello embedded world')
+        original_style = dict(section['style'])
+        chars = section['chars']
+        advances = [chars[i + 1]['origin'][0] - char['origin'][0]
+                    for i, char in enumerate(chars[:-1]) if char['c'] == ' ']
+        self.assertTrue(all(advance > 3 for advance in advances))
+        for text in ('Hello other world', 'Hello new world'):
+            edit_section(pdf.doc, 0, section, text)
+            pdf.restore(pdf.bytes())
+            page = pdf.doc[0]
+            self.assertEqual(page.get_text(), text + '\n')
+            section = text_sections(page)[0]
+            self.assertEqual(section['text'], text)
+            for key in ('font', 'size', 'color'):
+                self.assertEqual(section['style'][key], original_style[key])
+            written = section['chars']
+            gaps = [written[i + 1]['origin'][0] - char['origin'][0]
+                    for i, char in enumerate(written[:-1]) if char['c'] == ' ']
+            self.assertEqual(len(gaps), 2)
+            for gap in gaps:
+                self.assertAlmostEqual(gap, advances[0], places=2)
+
     def test_resized_box_wraps(self):
         section = text_sections(self.pdf.doc[0])[0]
         rect = fitz.Rect(section['rect'])

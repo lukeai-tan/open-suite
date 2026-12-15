@@ -9,6 +9,7 @@ from bisect import bisect_right
 from collections import deque
 from itertools import chain, groupby
 from operator import ge, itemgetter
+from statistics import median
 import fitz
 from rich_boxes import apply_redactions
 
@@ -257,11 +258,14 @@ def select_text(page, start, end, all_lines=None):
     return quads, '\n'.join(text)
 
 
-def font_for(doc, page, style, text):
-    """Reuse embedded font outlines; repair subsets lacking a Unicode cmap."""
+def font_for(doc, page, style, text, *, space_width=None):
+    """Reuse embedded outlines; recover missing character maps and space widths."""
     name = style['font']
     def plain(value):
         return value.split('+')[-1].replace(' ', '').lower()
+    def usable(font):
+        return (all(font.has_glyph(ord(c)) for c in set(text))
+                and (' ' not in text or font.text_length(' ') > 0))
     for xref, ext, kind, base, resource, *_ in page.get_fonts(full=True):
         if plain(base) != plain(name):
             continue
@@ -270,39 +274,74 @@ def font_for(doc, page, style, text):
             cache = getattr(doc, '_opdf_fonts', None)
             if cache is None:
                 cache = doc._opdf_fonts = {}
-            key = (plain(name), hashlib.sha256(data).digest())
+            # A section may use PDF positioning to override the font's own
+            # space metric. Keep differently positioned sections independent.
+            relative_space = space_width / style['size'] if space_width is not None and ' ' in text else None
+            key = (plain(name), hashlib.sha256(data).digest(), relative_space)
             cached = cache.get(key)
-            if cached and all(cached[0].has_glyph(ord(c)) for c in set(text)):
+            if cached and usable(cached[0]):
                 return cached
             font = fitz.Font(fontbuffer=data)
-            if not all(font.has_glyph(ord(c)) for c in text):
+            recover_mapping = not usable(font)
+            # Extraction and font-unit rounding can differ slightly. Keep
+            # ordinary usable fonts untouched when their advance already fits.
+            adjust_space = (relative_space is not None
+                            and abs(font.text_length(' ', fontsize=1) - relative_space) > .001)
+            if recover_mapping or adjust_space:
                 # ReportLab subsets often carry only a Mac cmap. PDF text traces
                 # supply the actual Unicode -> glyph-id mapping without guessing.
-                from fontTools.ttLib import TTFont
+                from fontTools.ttLib import TTFont, TTLibError, newTable
                 from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
-                tt = TTFont(io.BytesIO(data))
+                try:
+                    tt = TTFont(io.BytesIO(data))
+                except TTLibError as error:
+                    raise ValueError('Cannot safely repair this embedded font\'s character map or space width. '
+                                     'No font substitution was made. The document was not changed.') from error
+                if 'cmap' not in tt:
+                    # PDF producers may omit the table entirely: rendering uses
+                    # the PDF's encoding, which we recover from text traces below.
+                    tt['cmap'] = newTable('cmap')
+                    tt['cmap'].tableVersion = 0
+                    tt['cmap'].tables = []
                 mapping = dict(tt.getBestCmap() or {})
                 glyph_count = len(tt.getGlyphOrder())
-                for source_page in doc:
+                space_widths = {}
+                units = tt['head'].unitsPerEm if 'head' in tt else None
+                for source_page in (doc if recover_mapping else ()):
                     for trace in source_page.get_texttrace():
                         if plain(trace['font']) == plain(name):
-                            for unicode, gid, *_ in trace['chars']:
+                            for unicode, gid, origin, box in trace['chars']:
                                 if 0 <= unicode <= 0xFFFF and 0 < gid < glyph_count:
                                     mapping[unicode] = tt.getGlyphName(gid)
+                                    if unicode == 32 and units and trace['size'] > 0 and box[2] > box[0]:
+                                        advance = (box[2] - box[0]) / trace['size'] * units
+                                        space_widths.setdefault(mapping[unicode], []).append(advance)
+                # PDF width tables can retain a space advance that the embedded
+                # program sets to zero. Restore only an observed width for that
+                # exact glyph; never invent a width or substitute another font.
+                space = mapping.get(32)
+                if space and 'hmtx' in tt and units and relative_space is not None:
+                    advance, bearing = tt['hmtx'][space]
+                    tt['hmtx'][space] = (max(1, round(relative_space * units)), bearing)
+                elif space in space_widths and 'hmtx' in tt:
+                    advance, bearing = tt['hmtx'][space]
+                    if advance == 0:
+                        tt['hmtx'][space] = (round(median(space_widths[space])), bearing)
                 # Some PDF subsets have a Macintosh-only cmap. Recover its
                 # ASCII glyphs after verifying it agrees with observed PDF text.
                 # Do not guess the custom high-byte encoding used by subsets.
-                for table in tt['cmap'].tables:
-                    if table.platformID == 1 and table.platEncID == 0:
-                        ascii_map = {code: glyph for code, glyph in table.cmap.items() if 32 <= code < 127}
-                        shared = set(ascii_map) & set(mapping)
-                        if shared and all(ascii_map[c] == mapping[c] for c in shared):
-                            for code, glyph in ascii_map.items():
-                                mapping.setdefault(code, glyph)
-                cmap = CmapSubtable.newSubtable(4)
-                cmap.platformID, cmap.platEncID, cmap.language = 3, 1, 0
-                cmap.cmap = mapping
-                tt['cmap'].tables = [t for t in tt['cmap'].tables if not (t.platformID == 3 and t.platEncID == 1)] + [cmap]
+                if recover_mapping:
+                    for table in tt['cmap'].tables:
+                        if table.platformID == 1 and table.platEncID == 0:
+                            ascii_map = {code: glyph for code, glyph in table.cmap.items() if 32 <= code < 127}
+                            shared = set(ascii_map) & set(mapping)
+                            if shared and all(ascii_map[c] == mapping[c] for c in shared):
+                                for code, glyph in ascii_map.items():
+                                    mapping.setdefault(code, glyph)
+                    cmap = CmapSubtable.newSubtable(4)
+                    cmap.platformID, cmap.platEncID, cmap.language = 3, 1, 0
+                    cmap.cmap = mapping
+                    tt['cmap'].tables = [t for t in tt['cmap'].tables if not (t.platformID == 3 and t.platEncID == 1)] + [cmap]
                 buffer = io.BytesIO()
                 tt.save(buffer)
                 tt.close()
@@ -312,6 +351,9 @@ def font_for(doc, page, style, text):
             if missing:
                 raise ValueError('The embedded font lacks these replacement characters: ' + ''.join(missing) +
                                  '. Choose text supported by the font. The document was not changed.')
+            if not usable(font):
+                raise ValueError('Cannot safely recover the embedded font\'s space width from this PDF. '
+                                 'No font substitution was made. The document was not changed.')
             cache[key] = (font, data, None)
             if len(cache) > 32:
                 del cache[next(iter(cache))]
@@ -342,18 +384,31 @@ def removal_rects(chars):
     through the vertical centre of its own glyphs.
     """
     segments = []
-    for char in sorted(chars, key=lambda c: (round(c['origin'][1], 1), c['bbox'][0])):
+    ordered = sorted(chars, key=lambda c: (round(c['origin'][1], 1), c['bbox'][0]))
+    for index, char in enumerate(ordered):
         rect = fitz.Rect(char['bbox'])
-        if rect.width <= .2 or rect.height <= .2:
+        if char.get('c') == ' ' and index + 1 < len(ordered):
+            following = ordered[index + 1]
+            if abs(char['origin'][1] - following['origin'][1]) < .1:
+                # MuPDF's redaction sees the positioned advance, which can
+                # be much wider than rawdict's embedded-font space bounds.
+                rect.x1 = max(rect.x1, following['origin'][0])
+        # Tiny literal spaces can still be real PDF glyphs. Removing them
+        # prevents stale whitespace from surviving beside the replacement.
+        if rect.width <= 0 or rect.height <= .2 or (rect.width <= .2 and char.get('c') != ' '):
             continue
         middle = (rect.y0 + rect.y1) / 2
         rect.y0, rect.y1 = middle - rect.height * .04, middle + rect.height * .04
         baseline = char['origin'][1]
+        inset = min(.05, rect.width / 4)
         if segments and abs(segments[-1][0] - baseline) < .1 and rect.x0 <= segments[-1][1].x1 + .1:
+            if rect.x1 >= segments[-1][1].x1:
+                segments[-1][3] = inset
             segments[-1][1] |= rect
         else:
-            segments.append([baseline, rect])
-    return [rect + (.05, 0, -.05, 0) for _, rect in segments]
+            segments.append([baseline, rect, inset, inset])
+    return [rect + (left_inset, 0, -right_inset, 0)
+            for _, rect, left_inset, right_inset in segments]
 
 
 def replace_match(doc, match, text):
@@ -385,5 +440,4 @@ def replace_match(doc, match, text):
         color = fitz.sRGB_to_pdf(style['color'])
         page.insert_text(match['origin'], text, fontname=alias, fontsize=style['size'],
                          color=color, fill_opacity=style.get('alpha', 255) / 255)
-
 

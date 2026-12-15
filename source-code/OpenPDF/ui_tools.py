@@ -94,7 +94,9 @@ class TextCaret:
         height = max(1, min(y + height, self.widget.winfo_height()) - top)
         self.geometry = dict(x=box[0], y=top, width=1, height=height)
         self.marker.configure(background=color)
-        self.marker.place(**self.geometry)
+        # bbox() already includes the Text widget's border and padding. Tk's
+        # default inside placement adds that internal offset a second time.
+        self.marker.place(bordermode='outside', **self.geometry)
         self.marker.lift()
         self.visible = True
         if self.timer is not None:
@@ -108,7 +110,7 @@ class TextCaret:
         if self.visible:
             self.marker.place_forget()
         else:
-            self.marker.place(**self.geometry)
+            self.marker.place(bordermode='outside', **self.geometry)
         self.visible = not self.visible
         self.timer = self.widget.after(500, self.blink)
 

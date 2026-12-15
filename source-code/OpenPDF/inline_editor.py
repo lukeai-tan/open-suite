@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import ttk, font as tkfont
 import fitz
 from PIL import Image, ImageTk
-from box_tools import compact_text, edit_section, remove_section, wrap_text
+from box_tools import compact_text, edit_section, remove_section, section_space_width, wrap_text
 from text_tools import font_for
 from render_tools import pixmap_image
 from ui_tools import TextCaret, isolated_screen_font
@@ -31,7 +31,8 @@ class InlineEditor:
         page = app.pdf.doc[self.index]
         if page.rotation:
             raise ValueError('Rotate the page upright before using inline text editing.')
-        face, data, alias = font_for(app.pdf.doc, page, style, section['text'].replace('\n', ''))
+        face, data, alias = font_for(app.pdf.doc, page, style, section['text'].replace('\n', ''),
+                                    space_width=section_space_width(section))
         self.pdf_font = face
         family = style['font'].replace('-', ' ')
         if data and sys.platform == 'win32':
